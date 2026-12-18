@@ -1,0 +1,2767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AURORA</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" />
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05040d; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #world, #hud { image-rendering: crisp-edges; image-rendering: pixelated; }
+  #world { cursor: crosshair; }
+  #hud { pointer-events: none; }
+  #fatal {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 2rem; color: #ffc547; background: #05040d; font: 24px "VT323", monospace;
+    text-align: center; white-space: pre-wrap;
+  }
+  #fatal[hidden] { display: none; }
+</style>
+</head>
+<body>
+<canvas id="world"></canvas>
+<canvas id="hud"></canvas>
+<div id="fatal" hidden></div>
+
+<!-- =====================================================================
+     TERRAIN WORKER
+     Not executed by the page: its text is read as a string and started
+     from a Blob URL, so the project stays a single file.
+     ===================================================================== -->
+<script id="terrain-worker" type="text/js-worker">
+'use strict';
+
+// ---- periodic gradient noise -------------------------------------------
+function hash(ix, iy, seed) {
+  let h = (Math.imul(ix, 0x27d4eb2d) ^ Math.imul(iy, 0x165667b1) ^ seed) | 0;
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+const GX = new Float32Array([1, -1, 0, 0, 0.7071, -0.7071, 0.7071, -0.7071]);
+const GY = new Float32Array([0, 0, 1, -1, 0.7071, 0.7071, -0.7071, -0.7071]);
+
+// Perlin noise whose lattice repeats every `period` cells (x, y in cells).
+function pnoise(x, y, period, seed) {
+  const xf = Math.floor(x), yf = Math.floor(y);
+  const fx = x - xf, fy = y - yf;
+  let x0 = xf % period; if (x0 < 0) x0 += period;
+  let y0 = yf % period; if (y0 < 0) y0 += period;
+  const x1 = x0 + 1 === period ? 0 : x0 + 1;
+  const y1 = y0 + 1 === period ? 0 : y0 + 1;
+  const g00 = hash(x0, y0, seed) & 7, g10 = hash(x1, y0, seed) & 7;
+  const g01 = hash(x0, y1, seed) & 7, g11 = hash(x1, y1, seed) & 7;
+  const n00 = GX[g00] * fx + GY[g00] * fy;
+  const n10 = GX[g10] * (fx - 1) + GY[g10] * fy;
+  const n01 = GX[g01] * fx + GY[g01] * (fy - 1);
+  const n11 = GX[g11] * (fx - 1) + GY[g11] * (fy - 1);
+  const u = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+  const v = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+  const a = n00 + u * (n10 - n00);
+  const b = n01 + u * (n11 - n01);
+  return 1.4142 * (a + v * (b - a));
+}
+
+// Tile-space noise: u, v in tiles; integer freq keeps it periodic over one tile.
+function tnoise(u, v, freq, seed) { return pnoise(u * freq, v * freq, freq, seed); }
+
+function fbm(u, v, freq, octaves, seed) {
+  let sum = 0, amp = 1, norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += amp * tnoise(u, v, freq, seed + i * 1013);
+    norm += amp; amp *= 0.5; freq *= 2;
+  }
+  return sum / norm;
+}
+
+// Ridged multifractal: sharp crests where the noise crosses zero.
+function ridged(u, v, freq, octaves, seed) {
+  let sum = 0, amp = 0.5, weight = 1, norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    let n = 1 - Math.abs(tnoise(u, v, freq, seed + i * 7919));
+    n *= n; n *= weight;
+    weight = Math.min(1, Math.max(0, n * 2));
+    sum += n * amp; norm += amp;
+    amp *= 0.5; freq *= 2;
+  }
+  return sum / norm;
+}
+
+function smoothstep(a, b, x) {
+  let t = (x - a) / (b - a);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return t * t * (3 - 2 * t);
+}
+
+function progress(p, stage) { self.postMessage({ type: 'progress', p, stage }); }
+
+self.onmessage = (e) => {
+  try { generate(e.data); }
+  catch (err) { self.postMessage({ type: 'error', message: String((err && err.stack) || err) }); }
+};
+
+function generate(opts) {
+  const N = opts.size, S = opts.seed | 0, SEA = opts.sea, HR = opts.hRange;
+  const TEXEL = opts.tile / N;
+  const total = N * N;
+  const wrap = (i) => ((i % N) + N) % N;
+  const idx = (x, y) => wrap(y) * N + wrap(x);
+
+  const fjord = new Float32Array(total);   // |channel noise|, 0 = channel centre
+  const height = new Float32Array(total);  // normalised 0..1
+  const ice = new Uint8Array(total);       // 0 none, 1 floe, 2 shelf
+  const slope = new Float32Array(total);
+  const snow = new Uint8Array(total);      // 0..15
+  const lit = new Uint8Array(total);       // 0..255 baked sun visibility
+
+  // ---- 1. warped fjord channels + ridged mountains ----------------------
+  let hMax = 0;
+  for (let y = 0; y < N; y++) {
+    const v = y / N;
+    for (let x = 0; x < N; x++) {
+      const u = x / N;
+      // Domain warp (periodic offsets keep the result tileable).
+      const wx = fbm(u, v, 3, 4, S + 11);
+      const wy = fbm(u + 0.37, v + 0.71, 3, 4, S + 23);
+      const pu = u + 0.075 * wx, pv = v + 0.075 * wy;
+
+      // Zero crossings of this field become the winding water channels.
+      const f = (tnoise(pu, pv, 3, S + 37) + 0.3 * tnoise(pu, pv, 7, S + 41)) / 1.3;
+      const a = Math.abs(f);
+      const r = ridged(pu + 0.02 * wy, pv + 0.02 * wx, 6, 6, S + 53);
+      const broad = 0.5 + 0.5 * fbm(pu, pv, 2, 3, S + 67);
+
+      const coast = smoothstep(0.13, 0.18, a);    // steep fjord wall
+      const rise = smoothstep(0.15, 0.45, a);     // climb towards the ridges
+      const mount = (0.3 + 0.7 * broad) * (0.2 + 0.8 * Math.pow(r, 1.5));
+      const land = SEA + 0.03 + (1 - SEA - 0.03) * Math.pow(rise, 0.85) * mount;
+      const seabed = SEA - 0.03 - 0.05 * smoothstep(0.18, 0, a);
+      const h = seabed + (land - seabed) * coast;
+
+      const i = y * N + x;
+      fjord[i] = a;
+      height[i] = h;
+      if (h > hMax) hMax = h;
+    }
+    if ((y & 7) === 7) progress(0.62 * (y + 1) / N, 'WARPING FJORDS');
+  }
+
+  // ---- 2. normalise, ice shelves and floes ------------------------------
+  const scale = (1 - SEA) / Math.max(hMax - SEA, 1e-6);
+  for (let y = 0; y < N; y++) {
+    const v = y / N;
+    for (let x = 0; x < N; x++) {
+      const u = x / N, i = y * N + x;
+      let h = height[i];
+      if (h > SEA) { height[i] = SEA + (h - SEA) * scale; continue; }
+      const a = fjord[i];
+      // Shelves hug the fjord walls; the channel centre stays open.
+      const shelfN = fbm(u, v, 5, 3, S + 79);
+      if (a > 0.085 && shelfN > 0.05) {
+        ice[i] = 2;
+        height[i] = SEA + 0.004;
+        continue;
+      }
+      const fl = 0.7 * tnoise(u, v, 160, S + 83) + 0.6 * fbm(u, v, 4, 2, S + 89);
+      // Pack-ice field: stays at sea level, the shader breaks it into floes.
+      if (fl > 0.55 && a < 0.11) ice[i] = 1;
+    }
+    if ((y & 15) === 15) progress(0.62 + 0.08 * (y + 1) / N, 'CARVING ICE SHELVES');
+  }
+
+  // ---- 3. slope, snow and glacier cover --------------------------------
+  let maxEdge = 0;
+  for (let y = 0; y < N; y++) {
+    const v = y / N;
+    for (let x = 0; x < N; x++) {
+      const u = x / N, i = y * N + x;
+      const hC = height[i];
+      const hl = height[idx(x - 1, y)], hr = height[idx(x + 1, y)];
+      const hd = height[idx(x, y - 1)], hu = height[idx(x, y + 1)];
+      const dx = (hr - hl) * HR / (2 * TEXEL), dz = (hu - hd) * HR / (2 * TEXEL);
+      const sl = Math.hypot(dx, dz);
+      slope[i] = sl;
+      // Steepest texel-to-texel rise of the rendered surface (water is flat).
+      const s0 = Math.max(hC, SEA);
+      const edge = Math.max(Math.abs(Math.max(hr, SEA) - s0), Math.abs(Math.max(hu, SEA) - s0),
+                            Math.abs(Math.max(height[idx(x + 1, y + 1)], SEA) - s0) / Math.SQRT2);
+      if (edge > maxEdge) maxEdge = edge;
+      if (ice[i] || hC <= SEA) continue;
+
+      const alt = (hC - SEA) * HR;
+      const line = 360 + 170 * fbm(u, v, 6, 3, S + 71);
+      const cover = smoothstep(line - 90, line + 90, alt) * (1 - smoothstep(0.9, 1.6, sl));
+      // Glaciers: concave valley floors below the snow line.
+      const lap = (height[idx(x - 3, y)] + height[idx(x + 3, y)] + height[idx(x, y - 3)] +
+                   height[idx(x, y + 3)] - 4 * hC) * HR / (9 * TEXEL * TEXEL);
+      const glacier = smoothstep(line - 320, line - 60, alt) * smoothstep(0, 0.004, lap) *
+                      (1 - smoothstep(0.35, 0.7, sl));
+      // Flat lowland keeps a snow crust.
+      const lowland = alt > 20 ? (1 - smoothstep(0.05, 0.14, sl)) * 0.85 : 0;
+      snow[i] = Math.round(Math.min(1, Math.max(cover, glacier, lowland)) * 15);
+    }
+    if ((y & 15) === 15) progress(0.70 + 0.10 * (y + 1) / N, 'SETTLING SNOW');
+  }
+
+  // ---- 4. directional hill shadow (diagonal sweep, sun from +x+z) --------
+  // Walking along the light direction (-1,-1) we carry the highest shadow
+  // line seen so far, sinking by tan(elev) per step. Two laps per diagonal
+  // so the tile wraps cleanly.
+  const drop = Math.tan(opts.sunElev) * TEXEL * Math.SQRT2 / HR;
+  const soft = 6 / HR;
+  for (let k = 0; k < N; k++) {
+    let s = -1e9;
+    for (let i = 0; i < 2 * N; i++) {
+      const x = wrap(k - i), y = wrap(-i);
+      const j = y * N + x;
+      const hv = Math.max(height[j], SEA);
+      s -= drop;
+      if (i >= N) lit[j] = Math.round(255 * (1 - Math.min(1, Math.max(0, (s - hv) / soft))));
+      if (hv > s) s = hv;
+    }
+    if ((k & 31) === 31) progress(0.80 + 0.10 * (k + 1) / N, 'CASTING SHADOWS');
+  }
+
+  // ---- 5. outposts (ice shelves), radio towers (coastal cliff tops) -----
+  progress(0.90, 'SITING OUTPOSTS');
+  const wrapDist = (ax, ay, bx, by) => {
+    let dx = Math.abs(ax - bx); dx = Math.min(dx, N - dx);
+    let dy = Math.abs(ay - by); dy = Math.min(dy, N - dy);
+    return Math.hypot(dx, dy);
+  };
+  const pick = (cands, minDist, maxCount) => {
+    cands.sort((p, q) => q.score - p.score);
+    const out = [];
+    for (const c of cands) {
+      if (out.length >= maxCount) break;
+      if (out.every((o) => wrapDist(o.x, o.y, c.x, c.y) >= minDist)) out.push(c);
+    }
+    return out;
+  };
+  const rand = (x, y, s) => hash(x, y, S + s) / 4294967296;
+
+  const outC = [];
+  for (let y = 0; y < N; y += 6) {
+    for (let x = 0; x < N; x += 6) {
+      if (ice[y * N + x] !== 2) continue;
+      let ok = true;
+      for (let dy = -4; dy <= 4 && ok; dy += 2)
+        for (let dx = -4; dx <= 4; dx += 2)
+          if (ice[idx(x + dx, y + dy)] !== 2) { ok = false; break; }
+      if (ok) outC.push({ x, y, score: rand(x, y, 101) });
+    }
+  }
+
+  const DIRS = [];
+  for (let d = 0; d < 16; d++) DIRS.push([Math.cos(d * Math.PI / 8), Math.sin(d * Math.PI / 8)]);
+  const towC = [];
+  for (let y = 0; y < N; y += 4) {
+    for (let x = 0; x < N; x += 4) {
+      const i = y * N + x;
+      if (ice[i]) continue;
+      const alt = (height[i] - SEA) * HR;
+      if (alt < 15 || alt > 350 || slope[i] > 0.45) continue;
+      let minR = 99;
+      for (const [dx, dy] of DIRS) {
+        for (let r = 2; r <= 14 && r < minR; r++) {
+          const j = idx(Math.round(x + dx * r), Math.round(y + dy * r));
+          if (height[j] < SEA && ice[j] === 0) { minR = r; break; }
+        }
+      }
+      if (minR > 14) continue;
+      const steep = alt / (minR * TEXEL);
+      if (steep > 0.6) towC.push({ x, y, score: Math.min(steep, 4) + rand(x, y, 103) * 0.5 });
+    }
+  }
+  progress(0.95, 'SITING OUTPOSTS');
+
+  const toWorld = (type) => (c) => ({
+    type, x: c.x * TEXEL, z: c.y * TEXEL, y: (height[c.y * N + c.x] - SEA) * HR,
+  });
+  const sites = [
+    ...pick(outC, 90, 10).map(toWorld('outpost')),
+    ...pick(towC, 100, 10).map(toWorld('tower')),
+  ];
+
+  // Spawn point: the most open water, facing the longest clear run.
+  let spawn = { x: 0, z: 0, yaw: 0, score: -1 };
+  for (let y = 0; y < N; y += 16) {
+    for (let x = 0; x < N; x += 16) {
+      if (height[y * N + x] >= SEA) continue;
+      let open = 0;
+      for (const [dx, dy] of DIRS)
+        for (const r of [8, 16, 24, 32])
+          if (height[idx(Math.round(x + dx * r), Math.round(y + dy * r))] < SEA + 0.005) open++;
+      const score = open + rand(x, y, 107);
+      if (score > spawn.score) spawn = { x, y, score };
+    }
+  }
+  let bestRun = -1, bestDir = DIRS[0];
+  for (const d of DIRS) {
+    let r = 1;
+    while (r < 200 && height[idx(Math.round(spawn.x + d[0] * r), Math.round(spawn.y + d[1] * r))] < SEA + 0.005) r++;
+    if (r > bestRun) { bestRun = r; bestDir = d; }
+  }
+  const spawnOut = { x: spawn.x * TEXEL, z: spawn.y * TEXEL, yaw: Math.atan2(bestDir[0], bestDir[1]) };
+
+  // ---- 6. coarse max-height grid (raymarch acceleration) ----------------
+  // Each 8x8-texel cell stores the max height over itself (+1 texel border
+  // for bilinear), then dilated by 1, 4 and 16 cells. If a ray point is
+  // above level L's value it can move B_L metres sideways without hitting.
+  progress(0.96, 'BUILDING MAX GRID');
+  const CELL = 8, M = N / CELL;
+  const wrapM = (i) => ((i % M) + M) % M;
+  const cellMax = new Float32Array(M * M);
+  for (let cy = 0; cy < M; cy++) {
+    for (let cx = 0; cx < M; cx++) {
+      let m = SEA;
+      for (let y = cy * CELL - 1; y <= cy * CELL + CELL; y++)
+        for (let x = cx * CELL - 1; x <= cx * CELL + CELL; x++) {
+          const h = height[idx(x, y)];
+          if (h > m) m = h;
+        }
+      cellMax[cy * M + cx] = m;
+    }
+  }
+  const dilate = (src, r) => {
+    const tmp = new Float32Array(M * M), out = new Float32Array(M * M);
+    for (let y = 0; y < M; y++)
+      for (let x = 0; x < M; x++) {
+        let m = 0;
+        for (let d = -r; d <= r; d++) m = Math.max(m, src[y * M + wrapM(x + d)]);
+        tmp[y * M + x] = m;
+      }
+    for (let y = 0; y < M; y++)
+      for (let x = 0; x < M; x++) {
+        let m = 0;
+        for (let d = -r; d <= r; d++) m = Math.max(m, tmp[wrapM(y + d) * M + x]);
+        out[y * M + x] = m;
+      }
+    return out;
+  };
+  const levels = [dilate(cellMax, 1), dilate(cellMax, 4), dilate(cellMax, 16)];
+  const enc = (h) => Math.min(255, Math.ceil(Math.max(0, (h - SEA) / (1 - SEA)) * 255) + 1);
+  const accel = new Uint8Array(M * M * 4);
+  for (let i = 0; i < M * M; i++) {
+    accel[i * 4] = enc(levels[0][i]);
+    accel[i * 4 + 1] = enc(levels[1][i]);
+    accel[i * 4 + 2] = enc(levels[2][i]);
+    accel[i * 4 + 3] = 255;
+  }
+  const accelInfo = {
+    size: M,
+    radii: [1, 4, 16].map((r) => r * CELL * TEXEL),   // guaranteed clear distance (m)
+    // Lipschitz factor for the fine steps near the surface.
+    stepK: 1 / (1 + 1.5 * maxEdge * HR / TEXEL),
+    maxSlope: maxEdge * HR / TEXEL,
+  };
+
+  // ---- 7. pack into RGBA8 ----------------------------------------------
+  // R,G = 16-bit height (hi, lo) · B = snow<<4 | ice · A = baked sun visibility
+  progress(0.97, 'PACKING TEXTURE');
+  const rgba = new Uint8Array(total * 4);
+  for (let i = 0; i < total; i++) {
+    const h16 = Math.round(Math.min(1, Math.max(0, height[i])) * 65535);
+    rgba[i * 4] = h16 >> 8;
+    rgba[i * 4 + 1] = h16 & 255;
+    rgba[i * 4 + 2] = (snow[i] << 4) | ice[i];
+    rgba[i * 4 + 3] = lit[i];
+  }
+  progress(1, 'DONE');
+  self.postMessage({ type: 'done', size: N, rgba, heights: height, sites, spawn: spawnOut, accel, accelInfo },
+                   [rgba.buffer, height.buffer, accel.buffer]);
+}
+</script>
+
+<script>
+(() => {
+'use strict';
+
+// =========================================================================
+// CONFIG
+// =========================================================================
+const params = new URLSearchParams(location.search);
+const CFG = {
+  maxLowH: 340, minLowH: 240,      // internal render height range (dynamic)
+  physicsStep: 1 / 60,
+  marchFar: 7000,                  // m; terrain fully fogged here
+  clip: [0.5, 20000],              // near/far shared by raymarch depth and raster passes
+  cloudY: 150,                     // ice-crystal cloud layer (below cruise height)
+  clearance: 20,                   // m kept below the predicted flight path
+  idleMs: 5000,                    // hands off the mouse this long -> patrol
+  terrain: {
+    size: 1024, tile: 6144, hRange: 1400, sea: 0.10,
+    sunElev: 22 * Math.PI / 180,   // moon elevation (baked shadow + lighting)
+    seed: parseInt(params.get('seed'), 10) || 1337,
+  },
+};
+const MOON_DIR = (() => {
+  const e = CFG.terrain.sunElev, c = Math.cos(e) / Math.SQRT2;
+  return [c, Math.sin(e), c];
+})();
+
+// =========================================================================
+// PALETTE (32 colours). The post pass snaps every pixel to these.
+// =========================================================================
+const PALETTE_HEX = [
+  '#05040d', '#0e0b1f', '#1a1433', '#2b2747', '#4a4766', '#7a7891', '#b4b2c4', '#ecebf2',
+  '#0b1430', '#13235a', '#1f3a8a',
+  '#2a2470', '#3d2f9e', '#5b4bd1',
+  '#0f5c7a', '#1aa3c4', '#5fe0ee',
+  '#0b4a3a', '#138a5e', '#3fd08a',
+  '#5d8aa8', '#a8e4ef',
+  '#5a1458', '#a0218c', '#ee4fc4',
+  '#8a4a0e', '#d98a1c', '#ffc547', '#fff0a8',
+  '#4a0a1a', '#9a1230', '#e0324a',
+];
+const MAX_PALETTE = 32;
+const UI = {
+  ink: '#05040d', panel: '#0e0b1f', edge: '#2b2747', text: '#ecebf2', dim: '#7a7891',
+  amber: '#ffc547', amberDim: '#8a4a0e', phos: '#3fd08a', phosDim: '#138a5e', phosDark: '#06160f',
+  cyan: '#5fe0ee', ice: '#a8e4ef', steel: '#5d8aa8', magenta: '#ee4fc4', crimson: '#e0324a',
+};
+function paletteToFloats() {
+  const out = new Float32Array(MAX_PALETTE * 3);
+  PALETTE_HEX.forEach((hex, i) => {
+    const n = parseInt(hex.slice(1), 16);
+    out[i * 3] = ((n >> 16) & 255) / 255;
+    out[i * 3 + 1] = ((n >> 8) & 255) / 255;
+    out[i * 3 + 2] = (n & 255) / 255;
+  });
+  return out;
+}
+
+// =========================================================================
+// MATH
+// =========================================================================
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth01 = (t) => t * t * (3 - 2 * t);
+const wrapPi = (a) => { a = (a + Math.PI) % (2 * Math.PI); if (a < 0) a += 2 * Math.PI; return a - Math.PI; };
+const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scl3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const len3 = (a) => Math.hypot(a[0], a[1], a[2]);
+const norm3 = (a) => { const l = len3(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const lerp3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+
+// Quaternions [x, y, z, w]. Local axes: +Z forward, +Y up, -X right.
+const quat = {
+  axis(x, y, z, a) { const s = Math.sin(a / 2); return [x * s, y * s, z * s, Math.cos(a / 2)]; },
+  mul(a, b) {
+    return [
+      a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+      a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+      a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ];
+  },
+  rot(q, v) {
+    const [x, y, z, w] = q;
+    const tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+    return [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)];
+  },
+  slerp(a, b, t) {
+    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let bb = b;
+    if (d < 0) { d = -d; bb = [-b[0], -b[1], -b[2], -b[3]]; }
+    let ka, kb;
+    if (d > 0.9995) { ka = 1 - t; kb = t; }
+    else { const th = Math.acos(d), s = Math.sin(th); ka = Math.sin((1 - t) * th) / s; kb = Math.sin(t * th) / s; }
+    const r = [a[0] * ka + bb[0] * kb, a[1] * ka + bb[1] * kb, a[2] * ka + bb[2] * kb, a[3] * ka + bb[3] * kb];
+    const l = Math.hypot(r[0], r[1], r[2], r[3]) || 1;
+    return [r[0] / l, r[1] / l, r[2] / l, r[3] / l];
+  },
+  // Rotation whose columns are (-right, up, fwd).
+  fromBasis(right, up, fwd) {
+    const m00 = -right[0], m10 = -right[1], m20 = -right[2];
+    const m01 = up[0], m11 = up[1], m21 = up[2];
+    const m02 = fwd[0], m12 = fwd[1], m22 = fwd[2];
+    const tr = m00 + m11 + m22;
+    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; return [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]; }
+    if (m00 > m11 && m00 > m22) { const s = Math.sqrt(1 + m00 - m11 - m22) * 2; return [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]; }
+    if (m11 > m22) { const s = Math.sqrt(1 + m11 - m00 - m22) * 2; return [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]; }
+    const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+    return [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s];
+  },
+  basis(q) {
+    const fwd = quat.rot(q, [0, 0, 1]), up = quat.rot(q, [0, 1, 0]);
+    return { fwd, up, right: cross3(fwd, up) };
+  },
+  look(fwd, upHint) {
+    const right = norm3(cross3(fwd, upHint));
+    return quat.fromBasis(right, cross3(right, fwd), fwd);
+  },
+};
+
+// Column-major 4x4 helpers.
+function mat4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++)
+    for (let r = 0; r < 4; r++)
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  return o;
+}
+function mat4FromQuatPos(q, p) {
+  const [x, y, z, w] = q;
+  return new Float32Array([
+    1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y), 0,
+    2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x), 0,
+    2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y), 0,
+    p[0], p[1], p[2], 1,
+  ]);
+}
+// View-projection for a camera at the origin (everything is drawn camera-relative).
+function viewProj(cam, aspect) {
+  const { right: r, up: u, fwd: f } = cam;
+  const V = new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, 0, 0, 0, 1]);
+  const [n, fa] = CFG.clip, k = 1 / Math.tan(cam.fov / 2);
+  const P = new Float32Array([k / aspect, 0, 0, 0, 0, k, 0, 0, 0, 0, (fa + n) / (n - fa), -1, 0, 0, 2 * fa * n / (n - fa), 0]);
+  return mat4Mul(P, V);
+}
+
+// =========================================================================
+// GL HELPERS
+// =========================================================================
+function createProgram(gl, vsSrc, fsSrc, label) {
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS) && !gl.isContextLost()) {
+      throw new Error(`${label}: shader compile failed\n${gl.getShaderInfoLog(sh)}`);
+    }
+    return sh;
+  };
+  const vs = compile(gl.VERTEX_SHADER, vsSrc);
+  const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS) && !gl.isContextLost()) {
+    throw new Error(`${label}: link failed\n${gl.getProgramInfoLog(prog)}`);
+  }
+  const uniforms = {};
+  const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS) || 0;
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(prog, i);
+    uniforms[info.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(prog, info.name);
+  }
+  return { prog, u: uniforms };
+}
+
+function makeTexture(gl, internalFormat, w, h, wrap = gl.CLAMP_TO_EDGE) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  return tex;
+}
+
+/**
+ * Low-res offscreen target.
+ *   COLOR0 RGBA8  colour; alpha = object id (0 world, 1..7 aircraft parts)
+ *   COLOR1 R32F   linear view depth in metres (if EXT_color_buffer_float)
+ *   DEPTH  24-bit, written by the raymarcher via gl_FragDepth, tested by rasterised passes
+ */
+function createRenderTarget(gl, w, h, withLinearDepth) {
+  const color = makeTexture(gl, gl.RGBA8, w, h);
+  const linear = withLinearDepth ? makeTexture(gl, gl.R32F, w, h) : null;
+  const depth = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
+  if (linear) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, linear, 0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  gl.drawBuffers(linear ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0]);
+  const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if (status !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
+    throw new Error(`render target incomplete: 0x${status.toString(16)}`);
+  }
+  return {
+    fbo, color, linear, width: w, height: h,
+    dispose() {
+      gl.deleteFramebuffer(fbo); gl.deleteTexture(color);
+      if (linear) gl.deleteTexture(linear);
+      gl.deleteRenderbuffer(depth);
+    },
+  };
+}
+
+const FULLSCREEN_VS = `#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// =========================================================================
+// SHADERS
+// =========================================================================
+
+// Terrain texture (RGBA8, REPEAT, NEAREST):
+//   R,G 16-bit height · B snow<<4 | ice (0 none, 1 pack ice, 2 shelf) · A baked moon visibility
+const TERRAIN_GLSL = `
+uniform sampler2D uTerrain;
+uniform float uSize;
+uniform float uTile;
+uniform float uHRange;
+uniform float uSea;
+
+vec4 texel(vec2 ij) { return texture(uTerrain, (ij + 0.5) / uSize); }
+float decodeH(vec4 t) { return dot(t.rg, vec2(65280.0, 255.0)) / 65535.0; }
+float decodeSnow(float b) { return floor(floor(b * 255.0 + 0.5) / 16.0) / 15.0; }
+float decodeIce(float b) { float v = floor(b * 255.0 + 0.5); return v - floor(v / 16.0) * 16.0; }
+`;
+
+// ---- post: outlines + palette quantisation + 4x4 Bayer dither -------------
+const POST_FS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uScene;
+uniform sampler2D uLinDepth;
+uniform int uHasDepth;
+uniform vec3 uPalette[${MAX_PALETTE}];
+uniform int uCount;
+uniform int uQuantize;
+uniform int uDither;
+out vec4 outColor;
+
+const float BAYER4[16] = float[16](
+   0.0,  8.0,  2.0, 10.0,
+  12.0,  4.0, 14.0,  6.0,
+   3.0, 11.0,  1.0,  9.0,
+  15.0,  7.0, 13.0,  5.0);
+
+vec3 weights(vec3 a, vec3 b) { float r = 0.5 * (a.r + b.r); return vec3(2.0 + r, 4.0, 3.0 - r); }
+float dist2(vec3 a, vec3 b) { vec3 d = a - b; return dot(weights(a, b) * d, d); }
+float idAt(ivec2 q) { return floor(texelFetch(uScene, q, 0).a * 8.0 + 0.5); }
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 lim = textureSize(uScene, 0) - 1;
+  vec4 s = texelFetch(uScene, p, 0);
+  vec3 c = s.rgb;
+
+  // 1px dark outline where the object id or depth jumps (aircraft only).
+  float id = floor(s.a * 8.0 + 0.5);
+  if (id > 0.5) {
+    float z = texelFetch(uLinDepth, p, 0).r;
+    bool edge = false;
+    for (int k = 0; k < 4; k++) {
+      ivec2 o = k == 0 ? ivec2(1, 0) : k == 1 ? ivec2(-1, 0) : k == 2 ? ivec2(0, 1) : ivec2(0, -1);
+      ivec2 q = clamp(p + o, ivec2(0), lim);
+      float idn = idAt(q);
+      if (idn < 0.5) edge = true;
+      else if (idn != id && id != 7.0 && idn != 7.0) edge = true;
+      else if (uHasDepth == 1 && abs(texelFetch(uLinDepth, q, 0).r - z) > max(0.6, z * 0.05)) edge = true;
+    }
+    if (edge) c = vec3(0.02, 0.016, 0.05);
+  }
+
+  if (uQuantize == 0) { outColor = vec4(c, 1.0); return; }
+  float d1 = 1e9, d2 = 1e9;
+  vec3 c1 = vec3(0.0), c2 = vec3(0.0);
+  for (int i = 0; i < ${MAX_PALETTE}; i++) {
+    if (i >= uCount) break;
+    vec3 q = uPalette[i];
+    float d = dist2(c, q);
+    if (d < d1) { d2 = d1; c2 = c1; d1 = d; c1 = q; }
+    else if (d < d2) { d2 = d; c2 = q; }
+  }
+  vec3 result = c1;
+  if (uDither == 1) {
+    vec3 e = c2 - c1;
+    vec3 w = weights(c1, c2);
+    float t = clamp(dot(w * (c - c1), e) / max(dot(w * e, e), 1e-6), 0.0, 1.0);
+    float threshold = (BAYER4[(p.y & 3) * 4 + (p.x & 3)] + 0.5) / 16.0;
+    result = t > threshold ? c2 : c1;
+  }
+  outColor = vec4(result, 1.0);
+}`;
+
+// ---- debug map: the packed texture drawn flat (REPEAT) ---------------------
+const MAP_FS = `#version 300 es
+precision highp float;
+precision highp int;
+${TERRAIN_GLSL}
+uniform vec2 uRes;
+uniform vec2 uCenter;
+uniform float uZoom;
+uniform vec4 uSites[24];
+uniform int uSiteCount;
+uniform vec2 uCamDir;
+uniform int uGrid;
+out vec4 outColor;
+
+void main() {
+  float pxPerTile = uRes.y / uZoom;
+  vec2 sp = gl_FragCoord.xy - uRes * 0.5;
+  vec2 uv = vec2(-sp.x, sp.y) / pxPerTile + uCenter;   // east (-x) to the right
+  vec4 t = texture(uTerrain, uv);
+  float h = decodeH(t), snow = decodeSnow(t.b), ice = decodeIce(t.b), lit = t.a;
+  vec3 col;
+  if (ice > 1.5) col = vec3(0.70, 0.88, 0.95);
+  else if (ice > 0.5) col = vec3(0.30, 0.55, 0.62);
+  else if (h < uSea) col = mix(vec3(0.01, 0.05, 0.04), vec3(0.04, 0.18, 0.16), smoothstep(uSea - 0.08, uSea, h));
+  else if (snow > 0.5) col = vec3(0.86, 0.92, 1.0);
+  else col = mix(vec3(0.10, 0.09, 0.14), vec3(0.48, 0.46, 0.58), (h - uSea) / (1.0 - uSea));
+  col *= mix(vec3(0.30, 0.40, 0.75), vec3(1.0), lit);
+  if (uGrid == 1) {
+    vec2 g = abs(fract(uv + 0.5) - 0.5) * pxPerTile;
+    if (min(g.x, g.y) < 0.5) col = vec3(1.0, 0.77, 0.28);
+  }
+  for (int i = 0; i < 24; i++) {
+    if (i >= uSiteCount) break;
+    vec2 d = uv - uSites[i].xy;
+    d -= floor(d + 0.5);
+    float m = max(abs(d.x), abs(d.y)) * pxPerTile;
+    if (m < 2.5) col = uSites[i].z > 0.5 ? vec3(0.88, 0.20, 0.29) : vec3(1.0, 0.6, 0.2);
+    else if (m < 3.5) col = vec3(0.02, 0.016, 0.05);
+  }
+  float along = dot(sp, uCamDir);
+  float perp = abs(dot(sp, vec2(-uCamDir.y, uCamDir.x)));
+  if ((along > 0.0 && along < 10.0 && perp < 0.75) || max(abs(sp.x), abs(sp.y)) < 2.0)
+    col = vec3(0.93, 0.31, 0.77);
+  outColor = vec4(col, 0.0);
+}`;
+
+// ---- the raymarched world --------------------------------------------------
+const WORLD_FS = `#version 300 es
+precision highp float;
+precision highp int;
+${TERRAIN_GLSL}
+uniform vec2 uRes;
+uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd;
+uniform float uTanHalfFov;
+uniform vec3 uMoonDir;
+uniform float uFar;
+uniform vec2 uClip;
+uniform sampler2D uAccel;      // max-height grid, levels dilated 1/4/16 cells
+uniform vec3 uAccelRadii;      // guaranteed clear distance per level (m)
+uniform float uStepK;          // Lipschitz factor from the steepest slope
+uniform float uTime;
+uniform float uCloudY;
+uniform float uStepScale;      // >1 coarser far steps (performance mode)
+uniform vec4 uLightPos[24];    // xyz, w = radius
+uniform vec4 uLightCol[24];    // rgb * intensity
+uniform int uLightCount;
+
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out float outLinearDepth;
+
+const int MAX_STEPS = 384;
+const vec3 FOG = vec3(0.24, 0.44, 0.52);         // ice-cyan haze
+const vec3 MOON_COL = vec3(0.88, 0.94, 1.06);
+const vec3 SHADE_COL = vec3(0.15, 0.21, 0.38);
+const vec3 SNOW = vec3(0.88, 0.93, 1.0);
+const vec3 SHELF = vec3(0.80, 0.90, 0.98);
+const vec3 FLOE = vec3(0.70, 0.85, 0.93);
+const vec3 FROST = vec3(0.97, 0.99, 1.0);
+const vec3 SEA_COL = vec3(0.020, 0.085, 0.065);   // deep ink green
+const float TAU = 6.2831853;
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+// Value noise with integer period P (keeps patterns identical when the world wraps).
+float vnoiseP(vec2 p, float P) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash12(mod(i, P)), b = hash12(mod(i + vec2(1.0, 0.0), P));
+  float c = hash12(mod(i + vec2(0.0, 1.0), P)), d = hash12(mod(i + vec2(1.0, 1.0), P));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// ---- terrain access ----
+float heightN(vec2 xz) {
+  vec2 st = xz * (uSize / uTile);
+  vec2 i = floor(st), f = st - i;
+  float a = decodeH(texel(i));
+  float b = decodeH(texel(i + vec2(1.0, 0.0)));
+  float c = decodeH(texel(i + vec2(0.0, 1.0)));
+  float d = decodeH(texel(i + vec2(1.0, 1.0)));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float terrainY(vec2 xz) { return (heightN(xz) - uSea) * uHRange; }
+float surfaceY(vec2 xz) { return max(terrainY(xz), 0.0); }
+
+float safeStep(vec3 p, vec3 rd) {
+  vec3 hm = texture(uAccel, p.xz / uTile).rgb * ((1.0 - uSea) * uHRange);
+  float hor = max(length(rd.xz), 1e-4);
+  float best = 0.0;
+  for (int l = 0; l < 3; l++) {
+    float clear = p.y - hm[l];
+    if (clear > 0.0) {
+      float s = uAccelRadii[l] / hor;
+      if (rd.y < 0.0) s = min(s, clear / -rd.y);
+      best = max(best, s);
+    }
+  }
+  return best;
+}
+
+vec3 normalAt(vec2 xz) {
+  float e = uTile / uSize;
+  float hx = surfaceY(xz + vec2(e, 0.0)) - surfaceY(xz - vec2(e, 0.0));
+  float hz = surfaceY(xz + vec2(0.0, e)) - surfaceY(xz - vec2(0.0, e));
+  return normalize(vec3(-hx, 2.0 * e, -hz));
+}
+
+// x = snow (bilinear), y = moon visibility (bilinear), z = ice code (nearest)
+vec3 masksAt(vec2 xz) {
+  vec2 st = xz * (uSize / uTile);
+  vec2 i = floor(st), f = st - i;
+  vec4 t00 = texel(i), t10 = texel(i + vec2(1.0, 0.0));
+  vec4 t01 = texel(i + vec2(0.0, 1.0)), t11 = texel(i + vec2(1.0, 1.0));
+  vec4 s = vec4(decodeSnow(t00.b), decodeSnow(t10.b), decodeSnow(t01.b), decodeSnow(t11.b));
+  vec4 l = vec4(t00.a, t10.a, t01.a, t11.a);
+  return vec3(mix(mix(s.x, s.y, f.x), mix(s.z, s.w, f.x), f.y),
+              mix(mix(l.x, l.y, f.x), mix(l.z, l.w, f.x), f.y),
+              decodeIce(texel(floor(st + 0.5)).b));
+}
+
+// ---- sky ----
+// Aurora: layered curtains in angular space. Vertical rays come from sines of
+// azimuth (integer frequencies, so the seam at +-pi is invisible); the lower
+// edge waves with time. Teal-green at the hem, magenta at the top.
+vec3 aurora(vec3 rd) {
+  if (rd.y <= 0.0) return vec3(0.0);
+  float a = atan(rd.x, rd.z);
+  float e = asin(min(rd.y, 1.0));
+  float t = uTime;
+  float window = 0.25 + 0.75 * smoothstep(-0.5, 0.9, cos(a + 0.3));
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    float fi = float(i);
+    float base = 0.20 + 0.07 * fi + 0.05 * sin(a * 2.0 + fi * 1.7 + t * 0.06)
+               + 0.025 * sin(a * 5.0 - t * 0.09 + fi * 2.1);
+    float h = e - base;
+    float v = smoothstep(-0.012, 0.006, h) * exp(-max(h, 0.0) * (6.0 + fi * 2.0));
+    float aw = a + 0.10 * sin(a * 3.0 + t * 0.13 + fi * 2.3) + 0.03 * sin(e * 11.0 + t * 0.4 + fi);
+    float rays = 0.5 + 0.5 * sin(aw * 53.0 + fi * 5.0 + t * 0.5) * sin(aw * 19.0 - t * 0.3 + fi * 1.3);
+    rays *= rays;
+    vec3 c = mix(vec3(0.10, 1.0, 0.55), vec3(0.95, 0.22, 0.78), smoothstep(0.0, 0.22, h));
+    acc += c * v * (0.25 + 1.1 * rays) * (0.6 - fi * 0.11);
+  }
+  return acc * window * smoothstep(0.0, 0.06, rd.y);
+}
+
+vec3 skyColor(vec3 rd) {
+  float y = max(rd.y, 0.0);
+  vec3 col = mix(FOG, vec3(0.05, 0.06, 0.19), smoothstep(0.0, 0.22, y));
+  col = mix(col, vec3(0.012, 0.016, 0.05), smoothstep(0.2, 0.8, y));
+  vec3 au = aurora(rd);
+  col += au;
+  // Stars: sparse 1px points from a hash of the direction cell; slow twinkle.
+  if (rd.y > 0.03) {
+    vec2 cell = floor(vec2(atan(rd.x, rd.z), asin(rd.y)) * 230.0);
+    float h = hash12(cell + 17.0);
+    if (h > 0.9955) {
+      float tw = 0.55 + 0.45 * sin(uTime * (1.5 + h * 9.0) + h * 300.0);
+      float b = (h - 0.9955) / 0.0045;
+      col += vec3(0.80, 0.88, 1.0) * (0.35 + 0.65 * b) * tw * smoothstep(0.03, 0.18, rd.y)
+           * (1.0 - min(length(au) * 1.5, 0.85));
+    }
+  }
+  // Moon: cold glow + a crescent cut from two discs.
+  float md = dot(rd, uMoonDir);
+  col += vec3(0.50, 0.64, 0.85) * (pow(max(md, 0.0), 900.0) * 0.3 + pow(max(md, 0.0), 60.0) * 0.05);
+  const float R = 0.032;
+  if (md > cos(R)) {
+    vec3 side = normalize(cross(uMoonDir, vec3(0.0, 1.0, 0.0)));
+    vec3 m2 = normalize(uMoonDir + (side * 0.75 + vec3(0.0, 0.35, 0.0)) * R);
+    if (dot(rd, m2) < cos(R * 0.92)) col = vec3(0.92, 0.96, 1.0);
+  }
+  return col;
+}
+
+float fogAmount(vec3 ro, vec3 rd, float t) {
+  const float A = 0.00035, B = 0.0035;
+  float ry = abs(rd.y) < 1e-4 ? 1e-4 : rd.y;
+  float integ = A * exp(-B * max(ro.y, 0.0)) * (1.0 - exp(-B * ry * t)) / (B * ry);
+  return max(1.0 - exp(-integ), smoothstep(uFar * 0.55, uFar, t));
+}
+
+// Point lights (outposts, towers, flares, aircraft glow) as hard pixel pools.
+vec3 pointLights(vec3 p, vec3 n) {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 24; i++) {
+    if (i >= uLightCount) break;
+    vec3 d = uLightPos[i].xyz - p;
+    d.xz -= uTile * floor(d.xz / uTile + 0.5);
+    float r = uLightPos[i].w;
+    float att = 1.0 / (1.0 + dot(d, d) / (r * r));
+    float facing = 0.35 + 0.65 * max(dot(n, normalize(d)), 0.0);
+    acc += uLightCol[i].rgb * (floor(att * facing * 4.0) / 4.0);
+  }
+  return acc;
+}
+
+// Voronoi with a period of one tile (cells of 16 m).
+vec4 voronoi(vec2 x, float P) {
+  vec2 n = floor(x), f = fract(x);
+  float d1 = 8.0, d2 = 8.0;
+  vec2 id = vec2(0.0);
+  for (int j = -1; j <= 1; j++)
+    for (int i = -1; i <= 1; i++) {
+      vec2 g = vec2(float(i), float(j));
+      vec2 c = mod(n + g, P);
+      vec2 r = g + hash22(c) * 0.8 + 0.1 - f;
+      float d = dot(r, r);
+      if (d < d1) { d2 = d1; d1 = d; id = c; }
+      else if (d < d2) d2 = d;
+    }
+  return vec4(sqrt(d1), sqrt(d2), hash12(id + 7.0), hash12(id + 31.0));
+}
+
+float band4(float x) { return min(floor(x * 4.0), 3.0) / 3.0; }
+
+vec3 shadeLand(vec3 p, vec3 rd, float ty, vec3 m) {
+  vec3 n = normalAt(p.xz);
+  float light = clamp(max(dot(n, uMoonDir), 0.0) * 1.8 + 0.05, 0.0, 1.0) * m.y;
+  vec3 albedo;
+  bool icy = true;
+  if (m.z > 1.5) albedo = SHELF;
+  else if (ty < 2.5) albedo = FROST;              // frost rim on the shore
+  else if (m.x > 0.5) albedo = SNOW;
+  else {
+    float tw = TAU / uTile;
+    float strata = fract(p.y / 46.0 + 0.35 * sin(p.x * tw * 3.0) + 0.35 * sin(p.z * tw * 2.0));
+    albedo = strata < 0.55 ? vec3(0.075, 0.068, 0.105) : vec3(0.14, 0.12, 0.19);
+    icy = false;
+  }
+  vec3 col = albedo * mix(SHADE_COL, MOON_COL, band4(light));
+  if (icy) {
+    float spec = pow(max(dot(reflect(-uMoonDir, n), -rd), 0.0), 30.0) * m.y;
+    col += step(0.7, spec) * vec3(0.5, 0.6, 0.7);
+  }
+  col += albedo * vec3(0.012, 0.04, 0.025);         // faint aurora bounce
+  col += albedo * pointLights(p, n);
+  return col;
+}
+
+vec3 shadeWater(vec3 p, vec3 rd, float t, float ty, vec3 m) {
+  float lit = m.y;
+  vec2 xz = p.xz;
+  // Ripple normal: four travelling waves whose wave vectors fit the tile.
+  float tw = TAU / uTile;
+  vec2 g = vec2(0.0), k;
+  k = vec2(560.0, 330.0) * tw;   g += k * cos(dot(k, xz) + uTime * 1.6);
+  k = vec2(-410.0, 520.0) * tw;  g += k * cos(dot(k, xz) + uTime * 1.9) * 0.8;
+  k = vec2(880.0, -260.0) * tw;  g += k * cos(dot(k, xz) - uTime * 2.4) * 0.55;
+  k = vec2(150.0, 1210.0) * tw;  g += k * cos(dot(k, xz) + uTime * 3.1) * 0.35;
+  float amp = 0.07 / (1.0 + t * 0.003);
+  vec3 n = normalize(vec3(-g.x * amp, 1.0, -g.y * amp));
+
+  // Reflection: the aurora, stars and moon shimmer with the ripples.
+  vec3 r = reflect(rd, n);
+  r.y = max(r.y, 0.015);
+  r = normalize(r);
+  float fres = 0.03 + 0.97 * pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0);
+  vec3 col = mix(SEA_COL * mix(0.6, 1.0, lit), skyColor(r), clamp(fres * 0.85 + 0.07, 0.0, 1.0));
+
+  // Floes: hard-edged Voronoi chunks with dark cracks, dense in the pack-ice field.
+  vec4 vo = voronoi(xz / 16.0, uTile / 16.0);
+  float pack = (m.z > 0.5 && m.z < 1.5) ? 0.8 : 0.0;
+  pack = max(pack, smoothstep(0.6, 0.82, vnoiseP(xz * (24.0 / uTile) + 3.7, 24.0)) * 0.45);
+  bool ice = vo.z < pack && (vo.y - vo.x) > 0.07;
+  vec3 nrm = vec3(0.0, 1.0, 0.0);
+  if (ice) {
+    vec3 fn = normalize(vec3((vo.w - 0.5) * 0.35, 1.0, (fract(vo.w * 7.0) - 0.5) * 0.35));
+    float l = clamp(dot(fn, uMoonDir) * 1.8 + 0.1, 0.0, 1.0) * lit;
+    col = FLOE * mix(SHADE_COL, MOON_COL, band4(l));
+    float spec = pow(max(dot(reflect(-uMoonDir, fn), -rd), 0.0), 40.0);
+    col += step(0.55, spec) * vec3(0.85, 0.95, 1.0) * lit;    // ice glint
+    nrm = fn;
+  }
+  // Frost rim: shallow water hugging the coast.
+  if (ty > -9.0) { col = FROST * mix(SHADE_COL, MOON_COL, band4(0.45 + 0.5 * lit)); ice = true; }
+  col += pointLights(p, nrm) * (ice ? FLOE : vec3(0.55, 0.50, 0.45));
+  return col;
+}
+
+void main() {
+  vec2 ndc = gl_FragCoord.xy / uRes * 2.0 - 1.0;
+  float aspect = uRes.x / uRes.y;
+  vec3 rd = normalize(uCamFwd + ndc.x * aspect * uTanHalfFov * uCamRight + ndc.y * uTanHalfFov * uCamUp);
+  vec3 ro = uCamPos;
+
+  float maxY = (1.0 - uSea) * uHRange + 1.0;
+  float t = 0.0, tPrev = 0.0;
+  bool hit = false, escaped = false;
+  if (ro.y > maxY) {
+    if (rd.y >= 0.0) escaped = true;
+    else t = tPrev = (ro.y - maxY) / -rd.y;
+  }
+  if (!escaped) {
+    bool done = false;
+    float floorK = 0.002 * uStepScale;
+    for (int i = 0; i < MAX_STEPS; i++) {
+      vec3 p = ro + rd * t;
+      if (rd.y > 0.0 && p.y > maxY) { escaped = true; done = true; break; }
+      float dh = p.y - surfaceY(p.xz);
+      if (dh < 0.0) { hit = true; done = true; break; }
+      if (t > uFar) { done = true; break; }
+      tPrev = t;
+      t += max(max(safeStep(p, rd), dh * uStepK), 0.25 + t * floorK);
+    }
+    if (!done) { hit = true; tPrev = t; }
+    if (hit) {
+      for (int k = 0; k < 8; k++) {
+        float tm = 0.5 * (tPrev + t);
+        vec3 pm = ro + rd * tm;
+        if (pm.y - surfaceY(pm.xz) < 0.0) t = tm; else tPrev = tm;
+      }
+      t = 0.5 * (tPrev + t);
+    }
+  }
+
+  vec3 col;
+  float viewZ = 1e6, tHit = 1e9;
+  if (hit) {
+    vec3 p = ro + rd * t;
+    vec3 m = masksAt(p.xz);
+    float ty = terrainY(p.xz);
+    col = ty <= 0.0 ? shadeWater(p, rd, t, ty, m) : shadeLand(p, rd, ty, m);
+    col = mix(col, FOG, fogAmount(ro, rd, t));
+    viewZ = t * dot(rd, uCamFwd);
+    tHit = t;
+  } else {
+    col = skyColor(rd);
+  }
+
+  // Thin ice-crystal cloud layer, drifting; dithering turns its alpha into a screen.
+  float tc = (uCloudY - ro.y) / rd.y;
+  if (tc > 0.0 && tc < min(tHit, uFar)) {
+    vec3 pc = ro + rd * tc;
+    vec2 q = pc.xz * (12.0 / uTile) + uTime * vec2(0.010, 0.004);
+    float nn = vnoiseP(q, 12.0) * 0.62 + vnoiseP(q * 2.0 + 5.3, 24.0) * 0.38;
+    float a = smoothstep(0.50, 0.78, nn) * 0.55 * (1.0 - smoothstep(uFar * 0.5, uFar, tc));
+    vec3 cc = mix(vec3(0.58, 0.72, 0.86), FOG, fogAmount(ro, rd, tc));
+    col = mix(col, cc, a);
+  }
+
+  outColor = vec4(col, 0.0);                  // alpha 0 = world id
+  outLinearDepth = viewZ;
+  float n = uClip.x, f = uClip.y;
+  float ndcZ = hit ? (f + n) / (f - n) - (2.0 * f * n) / ((f - n) * viewZ) : 1.0;
+  gl_FragDepth = clamp(ndcZ * 0.5 + 0.5, 0.0, 1.0);
+}`;
+
+// ---- aircraft: flat 3-band shading, id in alpha, linear depth -------------
+const MESH_VS = `#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aColor;
+layout(location = 3) in vec2 aPart;       // part id, emissive flag
+uniform mat4 uViewProj, uModel;
+uniform vec3 uCamFwd;
+out vec3 vN;
+flat out vec3 vColor;
+flat out vec2 vPart;
+out float vViewZ;
+void main() {
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vN = mat3(uModel) * aNormal;
+  vColor = aColor;
+  vPart = aPart;
+  vViewZ = dot(wp.xyz, uCamFwd);
+  gl_Position = uViewProj * wp;
+}`;
+
+const MESH_FS = `#version 300 es
+precision highp float;
+in vec3 vN;
+flat in vec3 vColor;
+flat in vec2 vPart;
+in float vViewZ;
+uniform vec3 uMoonDir;
+uniform float uGlow;
+layout(location = 0) out vec4 outColor;
+layout(location = 1) out float outLinearDepth;
+void main() {
+  vec3 n = normalize(vN);
+  float l = max(dot(n, uMoonDir), 0.0) * 0.85 + max(dot(n, normalize(vec3(-0.4, 0.55, -0.7))), 0.0) * 0.35;
+  float band = l < 0.22 ? 0.0 : l < 0.6 ? 0.5 : 1.0;          // 3 flat bands
+  vec3 c = vColor * mix(vec3(0.30, 0.36, 0.58), vec3(1.06, 1.03, 1.0), band);
+  if (vPart.y > 0.5) c = vColor * (0.9 + uGlow);                // nozzle glow
+  outColor = vec4(c, vPart.x / 8.0);
+  outLinearDepth = vViewZ;
+}`;
+
+// ---- points & lines: lights, particles, trails, masts ---------------------
+// Size > 0: world metres (scaled by distance); size < 0: fixed pixels.
+// Always rounded to whole pixels.
+const PART_VS = `#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec4 aColor;
+layout(location = 2) in float aSize;
+uniform mat4 uViewProj;
+uniform float uPxPerUnit;
+out vec4 vColor;
+void main() {
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+  float s = aSize < 0.0 ? -aSize : aSize * uPxPerUnit / max(gl_Position.w, 0.01);
+  gl_PointSize = clamp(floor(s + 0.5), 1.0, 8.0);
+  vColor = aColor;
+}`;
+const PART_FS = `#version 300 es
+precision mediump float;
+in vec4 vColor;
+layout(location = 0) out vec4 outColor;
+void main() { outColor = vColor; }`;
+
+// =========================================================================
+// AIRCRAFT MESH (original low-poly design, metres; +Z nose, +Y up, +X left)
+// Every part is built from the literal profile tables below.
+// =========================================================================
+const PAINT = {
+  orange: [1.0, 0.42, 0.08], white: [0.90, 0.92, 0.95], char: [0.14, 0.14, 0.17],
+  amber: [1.0, 0.62, 0.16], glow: [0.70, 0.90, 1.0],
+};
+const PART_ID = { body: 1, wing: 2, canard: 3, tail: 4, nozzle: 5, canopy: 6, glow: 7 };
+
+// Fuselage stations: z, half-width, top, bottom, paint of the segment that starts here.
+const FUSELAGE = [
+  [8.2, 0.00, 0.00, 0.00, 'char'],
+  [6.6, 0.42, 0.42, 0.38, 'white'],
+  [5.0, 0.70, 0.64, 0.55, 'orange'],
+  [3.0, 0.92, 0.84, 0.66, 'orange'],
+  [0.8, 1.05, 0.88, 0.72, 'white'],
+  [-1.6, 1.22, 0.84, 0.76, 'orange'],
+  [-4.2, 1.30, 0.74, 0.74, 'char'],
+  [-6.6, 1.20, 0.62, 0.64, 'char'],
+  [-7.1, 1.12, 0.58, 0.60, null],
+];
+// Forward-swept wing planform (x, z): the tip sits ahead of the root.
+const WING_INNER = [[1.0, -1.2], [5.2, 0.0], [5.2, -1.7], [1.0, -4.6]];
+const WING_TIP = [[5.2, 0.0], [6.6, 0.45], [6.6, -1.15], [5.2, -1.7]];
+const CANARD = [[0.85, 4.5], [2.9, 3.7], [2.9, 3.15], [0.85, 2.9]];
+// Twin canted fins: base front, base rear, top rear, top front.
+const FIN = [[0.80, 0.58, -3.9], [0.80, 0.58, -6.8], [1.40, 3.05, -7.6], [1.40, 3.05, -6.2]];
+// Bubble canopy stations: z, half-width, height above the sill.
+const CANOPY = [[5.3, 0.0, 0.0], [4.7, 0.42, 0.30], [3.9, 0.52, 0.52], [3.0, 0.50, 0.55], [2.1, 0.38, 0.38], [1.6, 0.0, 0.0]];
+const CANOPY_SILL = 0.70;
+const NOZZLE = { x: 0.55, y: -0.08, z0: -6.9, z1: -7.95, r0: 0.52, r1: 0.47, rGlow: 0.36 };
+const wingY = (x) => -0.2 + (x - 1.0) * 0.035;
+const PLANE_POINTS = {
+  navLeft: [6.6, wingY(6.6), -0.4],      // red
+  navRight: [-6.6, wingY(6.6), -0.4],    // green
+  tipLeft: [6.6, wingY(6.6), -1.1],
+  tipRight: [-6.6, wingY(6.6), -1.1],
+  nozzleLeft: [NOZZLE.x, NOZZLE.y, NOZZLE.z1],
+  nozzleRight: [-NOZZLE.x, NOZZLE.y, NOZZLE.z1],
+};
+
+function buildPlaneMesh() {
+  const out = [];
+  const tri = (a, b, c, col, id, center, emissive = 0) => {
+    let n = cross3(sub3(b, a), sub3(c, a));
+    if (len3(n) < 1e-9) return;
+    n = norm3(n);
+    const cen = scl3(add3(add3(a, b), c), 1 / 3);
+    if (dot3(n, sub3(cen, center)) < 0) n = scl3(n, -1);     // face outward
+    for (const p of [a, b, c]) out.push(p[0], p[1], p[2], n[0], n[1], n[2], col[0], col[1], col[2], id, emissive);
+  };
+  const quad = (a, b, c, d, col, id, center, em) => { tri(a, b, c, col, id, center, em); tri(a, c, d, col, id, center, em); };
+  const slab = (poly, dir, th, col, id) => {
+    const center = scl3(poly.reduce(add3, [0, 0, 0]), 1 / poly.length);
+    const top = poly.map((p) => add3(p, scl3(dir, th / 2)));
+    const bot = poly.map((p) => add3(p, scl3(dir, -th / 2)));
+    for (let i = 1; i < poly.length - 1; i++) {
+      tri(top[0], top[i], top[i + 1], col, id, center);
+      tri(bot[0], bot[i], bot[i + 1], col, id, center);
+    }
+    for (let i = 0; i < poly.length; i++) {
+      const j = (i + 1) % poly.length;
+      quad(top[i], top[j], bot[j], bot[i], col, id, center);
+    }
+  };
+
+  // Fuselage: octagonal rings.
+  const ring = ([z, w, t, b]) => [
+    [0.5 * w, t, z], [w, 0.45 * t, z], [w, -0.45 * b, z], [0.5 * w, -b, z],
+    [-0.5 * w, -b, z], [-w, -0.45 * b, z], [-w, 0.45 * t, z], [-0.5 * w, t, z],
+  ];
+  for (let i = 0; i < FUSELAGE.length - 1; i++) {
+    const r0 = ring(FUSELAGE[i]), r1 = ring(FUSELAGE[i + 1]);
+    const center = [0, 0, (FUSELAGE[i][0] + FUSELAGE[i + 1][0]) / 2];
+    for (let k = 0; k < 8; k++) {
+      const k1 = (k + 1) % 8;
+      quad(r0[k], r0[k1], r1[k1], r1[k], PAINT[FUSELAGE[i][4]], PART_ID.body, center);
+    }
+  }
+  const tail = ring(FUSELAGE[FUSELAGE.length - 1]);
+  const tailZ = FUSELAGE[FUSELAGE.length - 1][0];
+  for (let k = 0; k < 8; k++) tri(tail[k], tail[(k + 1) % 8], [0, 0, tailZ], PAINT.char, PART_ID.body, [0, 0, tailZ + 1]);
+
+  // Canopy: half rings over the spine.
+  const canRing = ([z, w, h]) => [0, 45, 90, 135, 180].map((d) => {
+    const a = d * Math.PI / 180;
+    return [w * Math.cos(a), CANOPY_SILL + h * Math.sin(a), z];
+  });
+  for (let i = 0; i < CANOPY.length - 1; i++) {
+    const r0 = canRing(CANOPY[i]), r1 = canRing(CANOPY[i + 1]);
+    const center = [0, CANOPY_SILL, (CANOPY[i][0] + CANOPY[i + 1][0]) / 2];
+    for (let k = 0; k < 4; k++) quad(r0[k], r0[k + 1], r1[k + 1], r1[k], PAINT.amber, PART_ID.canopy, center);
+  }
+
+  // Mirrored parts (s = +1 left, -1 right).
+  for (const s of [1, -1]) {
+    const mx = (p) => [p[0] * s, p[1], p[2]];
+    const wing3 = ([x, z]) => mx([x, wingY(x), z]);
+    slab(WING_INNER.map(wing3), [0, 1, 0], 0.24, PAINT.white, PART_ID.wing);
+    slab(WING_TIP.map(wing3), [0, 1, 0], 0.16, PAINT.orange, PART_ID.wing);
+    slab(CANARD.map(([x, z]) => mx([x, 0.22, z])), [0, 1, 0], 0.12, PAINT.orange, PART_ID.canard);
+
+    const fin = FIN.map(mx);
+    const finN = norm3(cross3(sub3(fin[1], fin[0]), sub3(fin[3], fin[0])));
+    const midF = lerp3(fin[0], fin[3], 0.5), midR = lerp3(fin[1], fin[2], 0.5);
+    slab([fin[0], fin[1], midR, midF], finN, 0.14, PAINT.orange, PART_ID.tail);
+    slab([midF, midR, fin[2], fin[3]], finN, 0.14, PAINT.white, PART_ID.tail);
+
+    // Engine nozzle: octagonal tube, annular lip, recessed glowing disc.
+    const N = NOZZLE, cx = N.x * s, cy = N.y;
+    const oct = (z, r) => Array.from({ length: 8 }, (_, k) => {
+      const a = k * Math.PI / 4 + Math.PI / 8;
+      return [cx + r * Math.cos(a), cy + r * Math.sin(a), z];
+    });
+    const a0 = oct(N.z0, N.r0), a1 = oct(N.z1, N.r1), g1 = oct(N.z1, N.rGlow), g2 = oct(N.z1 + 0.15, N.rGlow);
+    for (let k = 0; k < 8; k++) {
+      const k1 = (k + 1) % 8;
+      quad(a0[k], a0[k1], a1[k1], a1[k], PAINT.char, PART_ID.nozzle, [cx, cy, (N.z0 + N.z1) / 2]);
+      quad(a1[k], a1[k1], g1[k1], g1[k], PAINT.char, PART_ID.nozzle, [cx, cy, N.z1 + 1]);
+      tri(g2[k], g2[k1], [cx, cy, N.z1 + 0.15], PAINT.glow, PART_ID.glow, [cx, cy, N.z1 + 2], 1);
+    }
+  }
+  return new Float32Array(out);
+}
+
+// =========================================================================
+// RENDERER
+//   world   raymarch -> FBO (colour, linear depth, gl_FragDepth)
+//   plane   raster, depth-tested against the raymarched depth
+//   fx      points/lines (lights, particles, trails), depth-tested, no depth write
+//   post    outlines -> palette -> Bayer dither -> low-res canvas (CSS upscales)
+// =========================================================================
+const DYN_FLOATS = 8;           // pos3 color4 size1
+const DYN_MAX = 8000;
+
+function createRenderer(canvas, planeMesh) {
+  const gl = canvas.getContext('webgl2', {
+    antialias: false, alpha: false, depth: false, stencil: false,
+    premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance',
+  });
+  if (!gl) throw new Error('WebGL2 is not available in this browser.');
+  const floatRT = !!gl.getExtension('EXT_color_buffer_float');
+
+  const P = {
+    world: createProgram(gl, FULLSCREEN_VS, WORLD_FS, 'world'),
+    map: createProgram(gl, FULLSCREEN_VS, MAP_FS, 'map'),
+    post: createProgram(gl, FULLSCREEN_VS, POST_FS, 'post'),
+    mesh: createProgram(gl, MESH_VS, MESH_FS, 'mesh'),
+    part: createProgram(gl, PART_VS, PART_FS, 'particles'),
+  };
+  const emptyVao = gl.createVertexArray();
+
+  // aircraft VBO
+  const meshVao = gl.createVertexArray();
+  gl.bindVertexArray(meshVao);
+  const meshBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, planeMesh, gl.STATIC_DRAW);
+  const MS = 11 * 4;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, MS, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, MS, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, MS, 24);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 2, gl.FLOAT, false, MS, 36);
+  const meshCount = planeMesh.length / 11;
+
+  // dynamic points/lines VBO
+  const dynVao = gl.createVertexArray();
+  gl.bindVertexArray(dynVao);
+  const dynBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, DYN_MAX * DYN_FLOATS * 4, gl.DYNAMIC_DRAW);
+  const DS = DYN_FLOATS * 4;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, DS, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, DS, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, DS, 28);
+  gl.bindVertexArray(null);
+
+  gl.useProgram(P.post.prog);
+  gl.uniform3fv(P.post.u.uPalette, paletteToFloats());
+  gl.uniform1i(P.post.u.uCount, PALETTE_HEX.length);
+  gl.uniform1i(P.post.u.uScene, 0);
+  gl.uniform1i(P.post.u.uLinDepth, 3);
+  gl.uniform1i(P.post.u.uHasDepth, floatRT ? 1 : 0);
+
+  let target = null, terrainTex = null, accelTex = null;
+  const settings = { quantize: true, dither: true };
+
+  function resize(w, h) {
+    if (target && target.width === w && target.height === h) return;
+    canvas.width = w;
+    canvas.height = h;
+    target?.dispose();
+    target = createRenderTarget(gl, w, h, floatRT);
+  }
+
+  function uploadTerrain(T, rgba, accel, info) {
+    const up = (w, data) => {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, w, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      return tex;
+    };
+    gl.activeTexture(gl.TEXTURE1);
+    terrainTex = up(T.size, rgba);
+    gl.activeTexture(gl.TEXTURE2);
+    accelTex = up(info.size, accel);
+    for (const prog of [P.world, P.map]) {
+      gl.useProgram(prog.prog);
+      gl.uniform1i(prog.u.uTerrain, 1);
+      gl.uniform1f(prog.u.uSize, T.size);
+      gl.uniform1f(prog.u.uTile, T.tile);
+      gl.uniform1f(prog.u.uHRange, T.hRange);
+      gl.uniform1f(prog.u.uSea, T.sea);
+    }
+    gl.useProgram(P.world.prog);
+    gl.uniform1i(P.world.u.uAccel, 2);
+    gl.uniform3fv(P.world.u.uAccelRadii, info.radii);
+    gl.uniform1f(P.world.u.uStepK, info.stepK);
+  }
+
+  const dynData = new Float32Array(DYN_MAX * DYN_FLOATS);
+
+  function render(f) {
+    const { width: w, height: h } = target;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+    gl.viewport(0, 0, w, h);
+    if (target.linear) gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    gl.clearBufferfv(gl.COLOR, 0, [0.02, 0.016, 0.05, 0]);
+    if (target.linear) gl.clearBufferfv(gl.COLOR, 1, [1e6, 0, 0, 0]);
+    gl.clearBufferfv(gl.DEPTH, 0, [1]);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, terrainTex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, accelTex);
+    const both = target.linear ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0];
+
+    if (f.view === 'world' && terrainTex) {
+      const c = f.cam, aspect = w / h;
+      // 1. raymarch
+      gl.drawBuffers(both);
+      gl.bindVertexArray(emptyVao);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.ALWAYS);
+      const u = P.world.u;
+      gl.useProgram(P.world.prog);
+      gl.uniform2f(u.uRes, w, h);
+      gl.uniform3fv(u.uCamPos, c.pos);
+      gl.uniform3fv(u.uCamRight, c.right);
+      gl.uniform3fv(u.uCamUp, c.up);
+      gl.uniform3fv(u.uCamFwd, c.fwd);
+      gl.uniform1f(u.uTanHalfFov, Math.tan(c.fov / 2));
+      gl.uniform3fv(u.uMoonDir, MOON_DIR);
+      gl.uniform1f(u.uFar, CFG.marchFar);
+      gl.uniform2fv(u.uClip, CFG.clip);
+      gl.uniform1f(u.uTime, f.time);
+      gl.uniform1f(u.uCloudY, CFG.cloudY);
+      gl.uniform1f(u.uStepScale, f.stepScale);
+      gl.uniform4fv(u.uLightPos, f.lights.pos);
+      gl.uniform4fv(u.uLightCol, f.lights.col);
+      gl.uniform1i(u.uLightCount, f.lights.count);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      const vp = viewProj(c, aspect);
+      // 2. aircraft
+      if (f.plane) {
+        gl.depthFunc(gl.LESS);
+        gl.useProgram(P.mesh.prog);
+        gl.uniformMatrix4fv(P.mesh.u.uViewProj, false, vp);
+        gl.uniformMatrix4fv(P.mesh.u.uModel, false, f.plane.model);
+        gl.uniform3fv(P.mesh.u.uCamFwd, c.fwd);
+        gl.uniform3fv(P.mesh.u.uMoonDir, MOON_DIR);
+        gl.uniform1f(P.mesh.u.uGlow, f.plane.glow);
+        gl.bindVertexArray(meshVao);
+        gl.drawArrays(gl.TRIANGLES, 0, meshCount);
+      }
+      // 3. points & lines (blended, keep destination alpha = object id)
+      const d = f.dyn;
+      if (d.count > 0) {
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(false);
+        gl.enable(gl.BLEND);
+        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+        gl.useProgram(P.part.prog);
+        gl.uniformMatrix4fv(P.part.u.uViewProj, false, vp);
+        gl.uniform1f(P.part.u.uPxPerUnit, h / (2 * Math.tan(c.fov / 2)));
+        gl.bindVertexArray(dynVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, d.data, 0, d.count * DYN_FLOATS);
+        for (const [mode, start, count] of d.draws) {
+          if (count > 0) gl.drawArrays(mode === 'lines' ? gl.LINES : mode === 'strip' ? gl.LINE_STRIP : gl.POINTS, start, count);
+        }
+        gl.disable(gl.BLEND);
+        gl.depthMask(true);
+      }
+      gl.disable(gl.DEPTH_TEST);
+    } else if (f.view === 'map' && terrainTex) {
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+      gl.bindVertexArray(emptyVao);
+      const u = P.map.u, m = f.map;
+      gl.useProgram(P.map.prog);
+      gl.uniform2f(u.uRes, w, h);
+      gl.uniform2fv(u.uCenter, m.center);
+      gl.uniform1f(u.uZoom, m.zoom);
+      gl.uniform4fv(u.uSites, m.sites);
+      gl.uniform1i(u.uSiteCount, m.siteCount);
+      gl.uniform2fv(u.uCamDir, m.camDir);
+      gl.uniform1i(u.uGrid, m.grid ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    // 4. post
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, w, h);
+    gl.bindVertexArray(emptyVao);
+    gl.useProgram(P.post.prog);
+    gl.uniform1i(P.post.u.uQuantize, settings.quantize ? 1 : 0);
+    gl.uniform1i(P.post.u.uDither, settings.dither ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, target.linear || target.color);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, target.color);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  return {
+    gl, settings, resize, uploadTerrain, render, floatRT, dynData,
+    get target() { return target; },
+  };
+}
+
+// =========================================================================
+// HUD — Canvas 2D at the same low resolution as the world, upscaled by CSS.
+// Everything is drawn on whole pixels (fillRect), so it sits on the same grid.
+// =========================================================================
+const PIXEL_FONT = '"Press Start 2P", monospace';
+
+function createHud(canvas) {
+  const ctx = canvas.getContext('2d');
+  const ins = document.createElement('canvas');     // instrument layer (gets the glow)
+  const ictx = ins.getContext('2d');
+  let W = 0, H = 0, frost = null, staticKey = '', lastCockpitDraw = 0;
+  document.fonts?.load(`8px ${PIXEL_FONT}`).then(() => { staticKey = ''; }).catch(() => {});
+
+  function resize(w, h) {
+    W = w; H = h;
+    canvas.width = ins.width = w;
+    canvas.height = ins.height = h;
+    ctx.imageSmoothingEnabled = false;
+    frost = makeFrost(w, h);
+    staticKey = '';
+  }
+
+  // ---- pixel primitives ----
+  const px = (g, x, y) => g.fillRect(x, y, 1, 1);
+  function line(g, x0, y0, x1, y1, dither = false) {
+    x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+    const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    let err = dx + dy;
+    for (let n = 0; n < 2000; n++) {
+      if (!dither || ((x0 + y0) & 1) === 0) px(g, x0, y0);
+      if (x0 === x1 && y0 === y1) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) { err += dy; x0 += sx; }
+      if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+  }
+  function circle(g, cx, cy, r) {
+    let x = r, y = 0, err = 1 - r;
+    while (x >= y) {
+      for (const [a, b] of [[x, y], [y, x], [-y, x], [-x, y], [-x, -y], [-y, -x], [y, -x], [x, -y]]) px(g, cx + a, cy + b);
+      y++;
+      if (err < 0) err += 2 * y + 1; else { x--; err += 2 * (y - x) + 1; }
+    }
+  }
+  function text(g, s, x, y, color, align = 'left', size = 8) {
+    g.font = `${size}px ${PIXEL_FONT}`;
+    g.fillStyle = color;
+    g.textAlign = align;
+    g.textBaseline = 'top';
+    g.fillText(s, Math.round(x), Math.round(y));
+  }
+  function frame(g, x, y, w, h, color) {
+    g.fillStyle = color;
+    g.fillRect(x, y, w, 1); g.fillRect(x, y + h - 1, w, 1);
+    g.fillRect(x, y, 1, h); g.fillRect(x + w - 1, y, 1, h);
+  }
+
+  // ---- canopy frost: speckle thickening towards the edges + branching ferns ----
+  function makeFrost(w, h) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const g = c.getContext('2d');
+    let seed = 90217;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const cols = ['#ecebf2', '#a8e4ef', '#5d8aa8', '#b4b2c4'];
+    const edge = Math.min(w, h) * 0.12;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const e = Math.min(x, y, w - 1 - x, h - 1 - y) / edge;
+        if (e >= 1) continue;
+        if (rnd() < Math.pow(1 - e, 2.8) * 0.7) {
+          g.fillStyle = cols[(rnd() * (e < 0.3 ? 2 : 4)) | 0];
+          g.fillRect(x, y, 1, 1);
+        }
+      }
+    }
+    const walk = (x, y, dx, dy, len, depth) => {
+      for (let k = 0; k < len; k++) {
+        x += dx; y += dy;
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        g.fillStyle = depth ? '#a8e4ef' : '#ecebf2';
+        g.fillRect(x, y, 1, 1);
+        if (depth < 2 && rnd() < 0.16) {
+          const t = rnd() < 0.5 ? 1 : -1;
+          walk(x, y, Math.sign(dx - t * dy), Math.sign(dy + t * dx), (len - k) >> 1, depth + 1);
+        }
+      }
+    };
+    for (let i = 0; i < 80; i++) {
+      const side = (rnd() * 4) | 0, t = rnd();
+      if (side === 0) walk((t * w) | 0, 0, rnd() < 0.5 ? 1 : -1, 1, 6 + rnd() * 22, 0);
+      else if (side === 1) walk((t * w) | 0, h - 1, rnd() < 0.5 ? 1 : -1, -1, 6 + rnd() * 22, 0);
+      else if (side === 2) walk(0, (t * h) | 0, 1, rnd() < 0.5 ? 1 : -1, 6 + rnd() * 22, 0);
+      else walk(w - 1, (t * h) | 0, -1, rnd() < 0.5 ? 1 : -1, 6 + rnd() * 22, 0);
+    }
+    return c;
+  }
+
+  // ---- loading screen ----
+  function drawLoading(p, stage, seed, size, time) {
+    ctx.fillStyle = UI.ink;
+    ctx.fillRect(0, 0, W, H);
+    const cx = W >> 1, cy = H >> 1;
+    text(ctx, 'AURORA', cx, cy - 46, UI.amber, 'center', 16);
+    text(ctx, `CHARTING FJORDS  SEED ${seed}`, cx, cy - 22, UI.magenta, 'center');
+    const segs = 32, segW = 4, gap = 1;
+    const barW = segs * (segW + gap) - gap + 6, barH = 10;
+    const bx = cx - (barW >> 1), by = cy - 2;
+    frame(ctx, bx, by, barW, barH, UI.amber);
+    const filled = Math.floor(p * segs + 1e-6);
+    for (let i = 0; i < segs; i++) {
+      ctx.fillStyle = i < filled ? UI.amber : i === filled && Math.floor(time * 4) % 2 === 0 ? UI.cyan : '#1a1433';
+      ctx.fillRect(bx + 3 + i * (segW + gap), by + 3, segW, barH - 6);
+    }
+    text(ctx, stage, bx, by + barH + 6, UI.text);
+    text(ctx, `${Math.floor(p * 100)}%`, bx + barW, by + barH + 6, UI.cyan, 'right');
+  }
+
+  // ---- title + key hints (chase / top) ----
+  function drawStatic(s) {
+    ctx.clearRect(0, 0, W, H);
+    if (!s.visible) return;
+    text(ctx, 'AURORA', 8, 8, UI.amber, 'left', 16);
+    text(ctx, 'FJORD NIGHT PATROL', 9, 28, UI.magenta);
+    const modeName = { chase: 'CHASE', cockpit: 'COCKPIT', top: 'TOP-DOWN' }[s.mode];
+    text(ctx, `${modeName} CAM`, W - 8, 8, UI.ice, 'right');
+    text(ctx, s.patrol ? 'AUTO PATROL' : 'MANUAL', W - 8, 20, s.patrol ? UI.phos : UI.amber, 'right');
+    const rows = [
+      'MOUSE STEER  CLICK ROLL  HOLD BOOST',
+      'RMB/F FLARE  SPACE VIEW  H HUD  N SOUND',
+    ];
+    rows.forEach((r, i) => text(ctx, r, W >> 1, H - 22 + i * 11, i ? UI.dim : UI.text, 'center'));
+    if (s.sound === 'off') text(ctx, 'CLICK OR PRESS A KEY FOR SOUND', W >> 1, H - 36, UI.cyan, 'center');
+    if (s.sound === 'muted') text(ctx, 'SOUND OFF', W - 8, 32, UI.dim, 'right');
+  }
+
+  // ---- cockpit: HUD glass + CRT instrument panel ----
+  function drawCockpit(s, time) {
+    const g = ictx;
+    g.clearRect(0, 0, W, H);
+    const dashH = Math.round(H * 0.29), dashY = H - dashH;
+    const cx = W >> 1, cy = H >> 1;
+
+    // HUD glass: dithered phosphor green (reads as semi-transparent).
+    g.save();
+    g.beginPath(); g.rect(0, 0, W, dashY - 2); g.clip();
+    g.fillStyle = UI.phos;
+    const fovR = s.fov;
+    const pxAt = (a) => (H / 2) * Math.tan(clamp(a, -1.4, 1.4)) / Math.tan(fovR / 2);
+    const ux = -Math.sin(s.bank), uy = -Math.cos(s.bank);      // screen "sky" direction
+    const hx = -uy, hy = ux;                                    // along the horizon
+    for (let a = -30; a <= 30; a += 10) {
+      const off = pxAt(a * Math.PI / 180 - s.pitch);
+      if (Math.abs(off) > H * 0.42) continue;
+      const lx = cx + ux * off, ly = cy + uy * off;
+      const half = a === 0 ? W * 0.24 : 20, gapw = a === 0 ? 16 : 8;
+      line(g, lx - hx * half, ly - hy * half, lx - hx * gapw, ly - hy * gapw, true);
+      line(g, lx + hx * gapw, ly + hy * gapw, lx + hx * half, ly + hy * half, true);
+      if (a !== 0) text(g, String(Math.abs(a)), lx + hx * (half + 3) - 4, ly + hy * (half + 3) - 4, UI.phos);
+    }
+    // boresight
+    line(g, cx - 7, cy, cx - 3, cy, true); line(g, cx + 3, cy, cx + 7, cy, true);
+    line(g, cx, cy - 5, cx, cy - 2, true);
+    // speed / altitude boxes
+    const bw = 34, bh = 13, sxL = Math.round(cx - W * 0.3 - bw / 2), sxR = Math.round(cx + W * 0.3 - bw / 2);
+    for (const [bx, v] of [[sxL, s.speedKt], [sxR, s.alt]]) {
+      line(g, bx, cy - 6, bx + bw, cy - 6, true); line(g, bx, cy + bh - 6, bx + bw, cy + bh - 6, true);
+      line(g, bx, cy - 6, bx, cy + bh - 6, true); line(g, bx + bw, cy - 6, bx + bw, cy + bh - 6, true);
+      text(g, String(Math.round(v)), bx + bw / 2, cy - 3, UI.phos, 'center');
+    }
+    text(g, 'KT', sxL + bw / 2, cy + 10, UI.phosDim, 'center');
+    text(g, 'M', sxR + bw / 2, cy + 10, UI.phosDim, 'center');
+    // heading tape
+    const ty = 10;
+    for (let d = -40; d <= 40; d++) {
+      const hd = Math.round(s.hdg) + d;
+      if (hd % 5 !== 0) continue;
+      const x = cx + (hd - s.hdg) * 2;
+      line(g, x, ty, x, ty + (hd % 10 === 0 ? 4 : 2), true);
+      if (hd % 30 === 0) {
+        const v = ((hd % 360) + 360) % 360;
+        const lbl = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[v] ?? String(v / 10).padStart(2, '0');
+        text(g, lbl, x, ty + 6, UI.phos, 'center');
+      }
+    }
+    line(g, cx, ty - 3, cx, ty - 1);
+    if (s.boost > 0.5 && Math.floor(time * 4) % 2 === 0) text(g, 'BOOST', cx, cy + 34, UI.amber, 'center');
+    if (s.patrol) text(g, 'AUTO', cx, cy + 46, UI.phos, 'center');
+    g.restore();
+
+    // Instrument panel.
+    g.fillStyle = UI.panel;
+    g.fillRect(0, dashY, W, dashH);
+    g.fillStyle = UI.edge;
+    g.fillRect(0, dashY, W, 1);
+    g.fillStyle = '#1a1433';
+    for (let x = 6; x < W; x += 24) { g.fillRect(x, dashY + 3, 1, 1); g.fillRect(x, H - 3, 1, 1); }
+    const sz = dashH - 14, gap = 6;
+    const total = 4 * sz + 3 * gap;
+    let x0 = Math.round((W - total) / 2);
+    const sy = dashY + 8;
+    const screens = ['SPD', 'ATT', 'HDG', 'ALT'];
+    screens.forEach((name, i) => {
+      const sx = x0 + i * (sz + gap);
+      g.fillStyle = UI.phosDark;
+      g.fillRect(sx, sy, sz, sz);
+      frame(g, sx - 1, sy - 1, sz + 2, sz + 2, UI.edge);
+      const ccx = sx + (sz >> 1), ccy = sy + (sz >> 1), r = (sz >> 1) - 4;
+      g.save(); g.beginPath(); g.rect(sx, sy, sz, sz); g.clip();
+      if (name === 'ATT') drawAttitude(g, sx, sy, sz, s);
+      else if (name === 'SPD') drawDial(g, ccx, ccy, r, s.speedKt / 600, 12, String(Math.round(s.speedKt)), 'KT');
+      else if (name === 'ALT') {
+        drawDial(g, ccx, ccy, r, (s.alt % 1000) / 1000, 10, String(Math.round(s.alt)), 'M', s.alt / 10000);
+        text(g, `R${Math.round(s.agl)}`, ccx, sy + sz - 9, UI.phosDim, 'center');
+      } else drawCompass(g, ccx, ccy, r, s.hdg);
+      g.restore();
+      text(g, name, sx + 2, sy + 2, UI.amberDim);
+    });
+
+    // compose: frost, instruments, glow, scanlines
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(frost, 0, 0);
+    ctx.drawImage(ins, 0, 0);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.45;
+    ctx.filter = 'blur(1.5px)';
+    ctx.drawImage(ins, 0, 0);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
+    for (let y = 0; y < H; y += 2) ctx.fillRect(0, y, W, 1);
+  }
+
+  // Dial with ticks, amber needle(s) and a digital readout.
+  function drawDial(g, cx, cy, r, frac, ticks, value, unit, frac2 = null) {
+    g.fillStyle = UI.phosDim;
+    circle(g, cx, cy, r);
+    const start = -Math.PI * 1.25, sweep = Math.PI * 1.5;
+    const full = frac2 !== null;                       // altimeter uses the whole circle
+    const ang = (f) => full ? -Math.PI / 2 + f * Math.PI * 2 : start + clamp(f, 0, 1) * sweep;
+    g.fillStyle = UI.phos;
+    for (let i = 0; i <= ticks; i++) {
+      if (full && i === ticks) break;
+      const a = ang(i / ticks);
+      line(g, cx + Math.cos(a) * (r - 3), cy + Math.sin(a) * (r - 3), cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    }
+    g.fillStyle = UI.amber;
+    const a = ang(frac);
+    line(g, cx, cy, cx + Math.cos(a) * (r - 4), cy + Math.sin(a) * (r - 4));
+    if (full) { const a2 = ang(frac2 % 1); line(g, cx, cy, cx + Math.cos(a2) * (r * 0.5), cy + Math.sin(a2) * (r * 0.5)); }
+    g.fillRect(cx - 1, cy - 1, 3, 3);
+    text(g, value, cx, cy + (r >> 1) - 2, UI.phos, 'center');
+    text(g, unit, cx, cy - (r >> 1) - 2, UI.phosDim, 'center');
+  }
+
+  function drawAttitude(g, sx, sy, sz, s) {
+    const cx = sx + sz / 2, cy = sy + sz / 2;
+    const ppd = sz / 70;                                   // px per degree
+    const ux = -Math.sin(s.bank), uy = -Math.cos(s.bank);
+    const pitchDeg = s.pitch * 180 / Math.PI;
+    const h0x = cx - ux * pitchDeg * ppd, h0y = cy - uy * pitchDeg * ppd;
+    // ground fill, row by row
+    g.fillStyle = '#2a1a06';
+    for (let y = sy; y < sy + sz; y++) {
+      const dy = y + 0.5 - h0y;
+      if (Math.abs(ux) < 1e-4) {
+        if (uy * dy < 0) g.fillRect(sx, y, sz, 1);
+        continue;
+      }
+      const xb = h0x - uy * dy / ux;                      // horizon crossing on this row
+      if (ux > 0) { const x1 = clamp(Math.round(xb), sx, sx + sz); g.fillRect(sx, y, x1 - sx, 1); }
+      else { const x1 = clamp(Math.round(xb), sx, sx + sz); g.fillRect(x1, y, sx + sz - x1, 1); }
+    }
+    const hx = -uy, hy = ux;
+    g.fillStyle = UI.phos;
+    line(g, h0x - hx * sz, h0y - hy * sz, h0x + hx * sz, h0y + hy * sz);
+    for (const a of [-20, -10, 10, 20]) {
+      const lx = h0x + ux * a * ppd, ly = h0y + uy * a * ppd, w = a % 20 === 0 ? 9 : 5;
+      line(g, lx - hx * w, ly - hy * w, lx + hx * w, ly + hy * w);
+    }
+    // bank pointer
+    const r = sz / 2 - 4;
+    for (const b of [-60, -30, 0, 30, 60]) {
+      const a = -Math.PI / 2 + b * Math.PI / 180;
+      px(g, Math.round(cx + Math.cos(a) * r), Math.round(cy + Math.sin(a) * r));
+    }
+    const pa = -Math.PI / 2 - s.bank;
+    g.fillStyle = UI.amber;
+    g.fillRect(Math.round(cx + Math.cos(pa) * (r - 3)) - 1, Math.round(cy + Math.sin(pa) * (r - 3)) - 1, 3, 3);
+    // aircraft symbol
+    g.fillRect(Math.round(cx) - 12, Math.round(cy), 8, 1);
+    g.fillRect(Math.round(cx) + 5, Math.round(cy), 8, 1);
+    g.fillRect(Math.round(cx) - 1, Math.round(cy) - 1, 3, 3);
+  }
+
+  function drawCompass(g, cx, cy, r, hdg) {
+    g.fillStyle = UI.phosDim;
+    circle(g, cx, cy, r);
+    for (let d = 0; d < 360; d += 30) {
+      const a = (d - hdg - 90) * Math.PI / 180;
+      g.fillStyle = UI.phos;
+      line(g, cx + Math.cos(a) * (r - 3), cy + Math.sin(a) * (r - 3), cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+      const lbl = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[d];
+      if (lbl) text(g, lbl, cx + Math.cos(a) * (r - 9), cy + Math.sin(a) * (r - 9) - 3, d === 0 ? UI.crimson : UI.phos, 'center');
+    }
+    g.fillStyle = UI.amber;
+    g.fillRect(cx, cy - r - 1, 1, 4);
+    text(g, String(Math.round(hdg) % 360).padStart(3, '0'), cx, cy - 3, UI.amber, 'center');
+  }
+
+  function drawDebug(d) {
+    const lines = [`FPS ${d.fps.toFixed(0)}`, `${d.frameMs.toFixed(1)}MS`, `${W}X${H}`, `STEP ${d.stepScale.toFixed(1)}`];
+    ctx.fillStyle = 'rgba(5,4,13,0.8)';
+    ctx.fillRect(W - 76, 34, 72, lines.length * 10 + 4);
+    lines.forEach((l, i) => text(ctx, l, W - 8, 37 + i * 10, UI.cyan, 'right'));
+  }
+
+  function draw(s, time) {
+    if (s.lost) {
+      ctx.fillStyle = UI.ink; ctx.fillRect(0, 0, W, H);
+      text(ctx, 'SIGNAL LOST', W >> 1, (H >> 1) - 10, UI.amber, 'center', 16);
+      text(ctx, 'RESTORING GRAPHICS...', W >> 1, (H >> 1) + 12, UI.text, 'center');
+      staticKey = '';
+      return;
+    }
+    if (s.cockpit && s.visible) {
+      if (time - lastCockpitDraw >= 1 / 30) { drawCockpit(s, time); lastCockpitDraw = time; }
+      staticKey = '';
+    } else {
+      const key = [s.visible, s.mode, s.patrol, s.view, W, H, !!s.debug, s.sound].join('|');
+      if (key !== staticKey || s.debug) {
+        drawStatic(s);
+        if (s.view === 'map') text(ctx, 'MAP  G GRID  WHEEL ZOOM  M CLOSE', W >> 1, 40, UI.cyan, 'center');
+        staticKey = key;
+      }
+    }
+    if (s.debug) drawDebug(s.debug);
+  }
+
+  return { resize, drawLoading, draw, invalidate() { staticKey = ''; } };
+}
+
+// =========================================================================
+// AUDIO — fully procedural (Web Audio), no sound files.
+// Browsers only allow audio after a user gesture, so it starts on the first
+// click or key press. Continuous layers follow the flight state; one-shots
+// go through a short echo, like sound bouncing off the fjord walls.
+// =========================================================================
+function createAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx = null, muted = false, chordIdx = -1;
+  const N = {};
+  let lastWarn = -1e9;
+
+  // Cold minor chords for the ambient pad (Hz), changing every 9 s.
+  const CHORDS = [
+    [110.00, 164.81, 261.63, 329.63],
+    [87.31, 130.81, 220.00, 329.63],
+    [98.00, 146.83, 246.94, 293.66],
+    [82.41, 123.47, 207.65, 311.13],
+  ];
+
+  const now = () => ctx.currentTime;
+  const set = (p, v, tc = 0.08) => p.setTargetAtTime(v, now(), tc);
+
+  function gainNode(v, dest) { const g = ctx.createGain(); g.gain.value = v; if (dest) g.connect(dest); return g; }
+  function filter(type, freq, q, dest) {
+    const f = ctx.createBiquadFilter();
+    f.type = type; f.frequency.value = freq; f.Q.value = q;
+    if (dest) f.connect(dest);
+    return f;
+  }
+  function noiseLoop(dest) {
+    const s = ctx.createBufferSource();
+    s.buffer = N.noise; s.loop = true;
+    s.loopStart = Math.random(); s.connect(dest); s.start(0, Math.random() * 2);
+    return s;
+  }
+  function osc(type, freq, dest) { const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq; o.connect(dest); o.start(); return o; }
+
+  function build() {
+    const len = ctx.sampleRate * 2;
+    N.noise = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = N.noise.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+
+    N.comp = ctx.createDynamicsCompressor();
+    N.comp.threshold.value = -16; N.comp.ratio.value = 4;
+    N.comp.connect(ctx.destination);
+    N.meter = ctx.createAnalyser();                              // output level (test hook)
+    N.meter.fftSize = 2048;
+    N.comp.connect(N.meter);
+    N.master = gainNode(muted ? 0 : 0.85, N.comp);
+    N.cabin = filter('lowpass', 16000, 0.7, N.master);          // muffled inside the cockpit
+    N.engine = gainNode(1, N.cabin);                             // falls off with camera distance
+
+    // one-shot bus + fjord echo
+    N.sfx = gainNode(1, N.master);
+    N.echo = ctx.createDelay(1); N.echo.delayTime.value = 0.32;
+    const echoLp = filter('lowpass', 2000, 0.5);
+    const fb = gainNode(0.3), wet = gainNode(0.32, N.master);
+    N.sfx.connect(N.echo); N.echo.connect(echoLp); echoLp.connect(fb); fb.connect(N.echo); echoLp.connect(wet);
+
+    // jet roar: band-passed noise
+    N.roarG = gainNode(0, N.engine);
+    N.roarF = filter('bandpass', 500, 0.8, N.roarG);
+    noiseLoop(N.roarF);
+    // afterburner rumble: low-passed noise
+    N.burnG = gainNode(0, N.engine);
+    noiseLoop(filter('lowpass', 240, 1.2, N.burnG));
+    // turbine whine: two detuned saws, softened
+    N.whineG = gainNode(0, N.engine);
+    const whineF = filter('lowpass', 1400, 1, N.whineG);
+    N.w1 = osc('sawtooth', 200, whineF);
+    N.w2 = osc('sawtooth', 202.5, whineF);
+    // sub rumble
+    N.subG = gainNode(0, N.engine);
+    osc('sine', 46, N.subG);
+    // wind over the airframe (not attenuated by camera distance)
+    N.windG = gainNode(0, N.cabin);
+    N.windF = filter('bandpass', 900, 0.6, N.windG);
+    noiseLoop(N.windF);
+    // spray / snow hiss when skimming low
+    N.sprayG = gainNode(0, N.cabin);
+    noiseLoop(filter('highpass', 2600, 0.7, N.sprayG));
+
+    // ambient pad: four triangle voices, low-passed, into the echo
+    N.padG = gainNode(0, N.master);
+    const padF = filter('lowpass', 900, 0.5, N.padG);
+    N.padG.connect(N.echo);
+    N.pad = CHORDS[0].map((f) => osc('triangle', f, padF));
+    // slow swell on the pad
+    osc('sine', 0.07, gainNode(300, padF.frequency));
+  }
+
+  function start() {
+    if (!AC) return;
+    if (!ctx) {
+      try { ctx = new AC(); build(); } catch (err) { ctx = null; return; }
+    }
+    if (ctx.state === 'suspended' && !document.hidden) ctx.resume();
+  }
+
+  // ---- one-shot helpers ----
+  function panner(pan, dest) {
+    if (!ctx.createStereoPanner) return dest;
+    const p = ctx.createStereoPanner();
+    p.pan.value = clamp(pan, -1, 1);
+    p.connect(dest);
+    return p;
+  }
+  function envelope(g, t, attack, peak, dur) {
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  }
+  function burst({ dur, type = 'bandpass', f0, f1 = f0, q = 1, gain, pan = 0, delay = 0, attack = 0.005 }) {
+    const t = now() + delay;
+    const src = ctx.createBufferSource();
+    src.buffer = N.noise;
+    const f = ctx.createBiquadFilter();
+    f.type = type; f.Q.value = q;
+    f.frequency.setValueAtTime(f0, t);
+    f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain();
+    envelope(g, t, attack, gain, dur);
+    src.connect(f); f.connect(g); g.connect(panner(pan, N.sfx));
+    src.start(t, Math.random() * 1.5);
+    src.stop(t + dur + 0.05);
+  }
+  function tone({ type = 'sine', f0, f1 = f0, dur, gain, pan = 0, delay = 0, attack = 0.005 }) {
+    const t = now() + delay;
+    const o = ctx.createOscillator();
+    o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain();
+    envelope(g, t, attack, gain, dur);
+    o.connect(g); g.connect(panner(pan, N.sfx));
+    o.start(t);
+    o.stop(t + dur + 0.05);
+  }
+  const live = () => ctx && ctx.state === 'running' && !muted;
+
+  return {
+    start,
+    get state() { return !ctx ? 'off' : muted ? 'muted' : 'on'; },
+    toggleMute() {
+      start();
+      muted = !muted;
+      if (ctx) set(N.master.gain, muted ? 0 : 0.85, 0.05);
+    },
+    suspend(hidden) {
+      if (!ctx) return;
+      if (hidden) ctx.suspend(); else ctx.resume();
+    },
+
+    // Called every frame with the flight state.
+    update(s) {
+      if (!ctx || ctx.state !== 'running') return;
+      const sp = clamp((s.speed - 90) / 230, 0, 1);
+      set(N.engine.gain, 1 / (1 + s.camDist / 140), 0.15);
+      set(N.roarF.frequency, 380 + sp * 700 + s.boost * 500);
+      set(N.roarG.gain, 0.06 + sp * 0.08 + s.boost * 0.10);
+      set(N.burnG.gain, s.boost * 0.35);
+      const wf = 170 + sp * 120 + s.boost * 70;
+      set(N.w1.frequency, wf);
+      set(N.w2.frequency, wf * 1.012);
+      set(N.whineG.gain, 0.016 + s.boost * 0.012);
+      set(N.subG.gain, 0.05 + s.boost * 0.08);
+      set(N.windF.frequency, 700 + sp * 900);
+      set(N.windG.gain, (0.02 + sp * 0.05 + Math.min(Math.abs(s.bank), 1.5) * 0.03) * (s.cockpit ? 0.45 : 1));
+      set(N.sprayG.gain, s.lowFx * 0.14);
+      set(N.cabin.frequency, s.cockpit ? 1100 : 16000, 0.25);
+      set(N.padG.gain, s.ready ? 0.03 : 0, 1.5);
+      const idx = Math.floor(now() / 9) % CHORDS.length;
+      if (idx !== chordIdx) {
+        chordIdx = idx;
+        CHORDS[idx].forEach((f, i) => set(N.pad[i].frequency, f, 1.2));
+      }
+    },
+
+    flareLaunch(pan = 0) {
+      if (!live()) return;
+      burst({ dur: 0.16, type: 'lowpass', f0: 400, f1: 70, gain: 0.35, pan });            // thump
+      tone({ type: 'square', f0: 900, f1: 260, dur: 0.12, gain: 0.04, pan });             // pop
+      burst({ dur: 0.7, type: 'highpass', f0: 3500, f1: 1400, gain: 0.12, pan, delay: 0.03, attack: 0.02 }); // hiss
+    },
+    boom(dist, pan = 0) {
+      if (!live()) return;
+      const v = 1 / (1 + dist / 260);
+      if (v < 0.03) return;
+      const dull = 1 / (1 + dist / 700);                                               // far = duller
+      const delay = Math.min(dist / 343, 1.5);                                         // speed of sound
+      tone({ f0: 110, f1: 32, dur: 1.0, gain: 0.5 * v, pan, delay });
+      burst({ dur: 1.3, type: 'lowpass', f0: 300 + 1500 * dull, f1: 90, gain: 0.55 * v, pan, delay, attack: 0.004 });
+      for (let i = 0; i < 4; i++)
+        burst({ dur: 0.08, type: 'bandpass', f0: 2200 * dull + 400, q: 3, gain: 0.12 * v, pan, delay: delay + 0.15 + i * 0.07 + Math.random() * 0.05 });
+    },
+    roll(dir = 1) {
+      if (!live()) return;
+      burst({ dur: 0.85, type: 'bandpass', f0: 350, f1: 2600, q: 2.2, gain: 0.2, pan: 0.5 * dir, attack: 0.25 });
+    },
+    boostOn() {
+      if (!live()) return;
+      burst({ dur: 0.7, type: 'lowpass', f0: 180, f1: 2200, q: 1.5, gain: 0.3, attack: 0.05 });
+      tone({ type: 'sawtooth', f0: 70, f1: 150, dur: 0.6, gain: 0.05, attack: 0.05 });
+    },
+    blip(i = 0) {
+      if (!live()) return;
+      const base = [523.25, 659.25, 783.99][i % 3];
+      tone({ type: 'square', f0: base, dur: 0.06, gain: 0.035 });
+      tone({ type: 'square', f0: base * 1.5, dur: 0.08, gain: 0.035, delay: 0.07 });
+    },
+    warn() {
+      if (!live() || now() - lastWarn < 2.5) return;
+      lastWarn = now();
+      for (let i = 0; i < 2; i++) {
+        tone({ type: 'square', f0: 880, dur: 0.1, gain: 0.045, delay: i * 0.26 });
+        tone({ type: 'square', f0: 660, dur: 0.1, gain: 0.045, delay: i * 0.26 + 0.12 });
+      }
+    },
+    chime() {
+      if (!live()) return;
+      [440, 523.25, 659.25, 880].forEach((f, i) => tone({ type: 'triangle', f0: f, dur: 0.6, gain: 0.05, delay: i * 0.11 }));
+    },
+    // test hooks
+    get context() { return ctx; },
+    level() {
+      if (!N.meter) return 0;
+      const b = new Float32Array(N.meter.fftSize);
+      N.meter.getFloatTimeDomainData(b);
+      let sum = 0;
+      for (const v of b) sum += v * v;
+      return Math.sqrt(sum / b.length);
+    },
+  };
+}
+
+// =========================================================================
+// APP STATE
+// =========================================================================
+const worldCanvas = document.getElementById('world');
+const hudCanvas = document.getElementById('hud');
+function fatal(msg) {
+  const el = document.getElementById('fatal');
+  el.textContent = msg;
+  el.hidden = false;
+}
+
+const planeMesh = buildPlaneMesh();
+let renderer;
+try { renderer = createRenderer(worldCanvas, planeMesh); }
+catch (err) { fatal(err.message); throw err; }
+const hud = createHud(hudCanvas);
+const audio = createAudio();
+let audioCam = { pos: [0, 0, 0], right: [1, 0, 0] };
+const panOf = (pt) => clamp(dot3(norm3(sub3(pt, audioCam.pos)), audioCam.right), -1, 1) * 0.8;
+
+const T = { ...CFG.terrain, heights: null, sites: [], progress: 0, stage: 'STARTING WORKER', rgba: null, accel: null, accelInfo: null };
+let phase = 'loading', readyAt = 0, simTime = parseFloat(params.get('t')) || 0;
+let contextLost = false;
+let hudVisible = true, debugVisible = false, debugView = 'world';
+const mapState = { zoom: 1.6, grid: false };
+
+// ---- resolution (dynamic) ------------------------------------------------
+const lockedRes = parseInt(params.get('res'), 10);
+const view = { lowW: 0, lowH: clamp(lockedRes || CFG.maxLowH, CFG.minLowH, CFG.maxLowH), stepScale: 1 };
+function applyResolution() {
+  const w = window.innerWidth, h = window.innerHeight;
+  view.lowW = Math.max(1, Math.round(view.lowH * w / h));
+  if (!contextLost) renderer.resize(view.lowW, view.lowH);
+  hud.resize(view.lowW, view.lowH);
+}
+window.addEventListener('resize', applyResolution);
+
+// Frame-time governor: drop 20 px of height (down to 240) when frames run long,
+// creep back up after a long stable stretch; coarser far steps at the floor.
+const gov = { slow: 0, fast: 0, failAt: 9999, sinceFail: 0 };
+function governResolution(dt) {
+  if (lockedRes || phase !== 'ready' || dt > 0.1) return;     // ignore hitches / tab switches
+  if (dt > 1 / 50) { gov.slow += dt; gov.fast = 0; } else { gov.slow = Math.max(0, gov.slow - dt * 0.5); gov.fast += dt; }
+  gov.sinceFail += dt;
+  if (gov.slow > 1.0) {
+    gov.slow = 0;
+    if (view.lowH > CFG.minLowH) { gov.failAt = view.lowH; view.lowH -= 20; gov.sinceFail = 0; applyResolution(); }
+    else view.stepScale = Math.min(2.5, view.stepScale + 0.5);
+  } else if (gov.fast > 8) {
+    gov.fast = 0;
+    if (view.stepScale > 1) view.stepScale -= 0.5;
+    else if (view.lowH < CFG.maxLowH && (view.lowH + 20 < gov.failAt || gov.sinceFail > 45)) {
+      view.lowH += 20; applyResolution();
+    }
+  }
+}
+
+// ---- terrain generation (worker from the inline source) ------------------
+{
+  const src = document.getElementById('terrain-worker').textContent;
+  const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  const worker = new Worker(url);
+  URL.revokeObjectURL(url);
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') { T.progress = m.p; T.stage = m.stage; }
+    else if (m.type === 'error') fatal(`Terrain worker failed:\n${m.message}`);
+    else if (m.type === 'done') {
+      Object.assign(T, { heights: m.heights, sites: m.sites, rgba: m.rgba, accel: m.accel, accelInfo: m.accelInfo });
+      renderer.uploadTerrain(T, m.rgba, m.accel, m.accelInfo);
+      resetFlight(m.spawn);
+      T.progress = 1; T.stage = 'READY';
+      readyAt = performance.now() + 450;
+      worker.terminate();
+    }
+  };
+  worker.onerror = (e) => fatal(`Terrain worker failed:\n${e.message}`);
+  worker.postMessage({ size: T.size, tile: T.tile, hRange: T.hRange, sea: T.sea, sunElev: T.sunElev, seed: T.seed });
+}
+
+// CPU copy of the heightmap: flight, avoidance, camera clearance, effects.
+function terrainY(x, z) {
+  const N = T.size, s = N / T.tile;
+  const fx = x * s, fz = z * s;
+  const ix = Math.floor(fx), iz = Math.floor(fz), tx = fx - ix, tz = fz - iz;
+  const H = (i, j) => T.heights[(((j % N) + N) % N) * N + (((i % N) + N) % N)];
+  const a = H(ix, iz) + (H(ix + 1, iz) - H(ix, iz)) * tx;
+  const b = H(ix, iz + 1) + (H(ix + 1, iz + 1) - H(ix, iz + 1)) * tx;
+  return (a + (b - a) * tz - T.sea) * T.hRange;
+}
+const groundY = (x, z) => Math.max(terrainY(x, z), 0);
+
+// =========================================================================
+// FLIGHT MODEL (arcade) — heading/pitch/bank state, quaternion for drawing
+// =========================================================================
+const plane = {
+  pos: [0, 160, 0], prev: [0, 160, 0], vel: [0, 0, 150],
+  psi: 0, theta: 0, phi: 0, roll: 0, rollT: -1, rollDir: 1,
+  V: 150, boost: 0, psiDot: 0, agl: 100, q: [0, 0, 0, 1], prevQ: [0, 0, 0, 1],
+  patrol: false, patrolBase: 0, patrolT0: 0, avoidT: 0, avoidPsi: 0,
+};
+function planeQuat(p) {
+  return quat.mul(quat.mul(quat.axis(0, 1, 0, p.psi), quat.axis(1, 0, 0, -p.theta)), quat.axis(0, 0, 1, p.phi + p.roll));
+}
+function resetFlight(spawn) {
+  plane.pos = [spawn.x, 160, spawn.z];
+  plane.prev = plane.pos.slice();
+  plane.psi = spawn.yaw;
+  plane.q = plane.prevQ = planeQuat(plane);
+  rig.fs = [Math.sin(plane.psi), 0, Math.cos(plane.psi)];
+  const t = rigTarget(rig.mode);
+  rig.rel = rig.prevRel = t.rel; rig.q = rig.prevQ = t.q; rig.fov = rig.prevFov = t.fov;
+}
+
+// ---- input ----
+const input = { nx: 0, ny: 0, lastActive: -1e9, down: false, downAt: 0, rollRequest: false };
+const keys = new Set();
+function stick() {
+  const ax = (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0);
+  const ay = (keys.has('ArrowDown') ? 1 : 0) - (keys.has('ArrowUp') ? 1 : 0);
+  if (ax || ay) { input.lastActive = performance.now(); return { nx: ax * 0.55, ny: ay * 0.55 }; }
+  return { nx: input.nx, ny: input.ny };
+}
+const boostHeld = () => (input.down && performance.now() - input.downAt > 180) || keys.has('ShiftLeft') || keys.has('ShiftRight');
+
+// Terrain ahead along the predicted (turning) path -> climb angle needed.
+function climbNeeded(p) {
+  let need = -1, psi = p.psi, x = p.pos[0], z = p.pos[2];
+  const hs = p.V * Math.max(Math.cos(p.theta), 0.5), STEP = 0.35;
+  for (let k = 1; k <= 12; k++) {
+    psi += p.psiDot * STEP;
+    x += Math.sin(psi) * hs * STEP;
+    z += Math.cos(psi) * hs * STEP;
+    const req = Math.atan2(groundY(x, z) + CFG.clearance - p.pos[1], hs * STEP * k);
+    if (req > need) need = req;
+  }
+  return need;
+}
+// When climbing is not enough, pick the clearest nearby heading.
+function escapeHeading(p) {
+  let best = p.psi, bestScore = Infinity;
+  for (const off of [0, 0.6, -0.6, 1.2, -1.2, 1.9, -1.9, 2.6, -2.6]) {
+    const psi = p.psi + off;
+    let m = -Infinity;
+    for (let k = 1; k <= 10; k++) {
+      const d = p.V * 0.3 * k;
+      m = Math.max(m, groundY(p.pos[0] + Math.sin(psi) * d, p.pos[2] + Math.cos(psi) * d));
+    }
+    const score = m + Math.abs(off) * 40;
+    if (score < bestScore) { bestScore = score; best = psi; }
+  }
+  return best;
+}
+// Terrain-following altitude hold.
+function holdAltitude(p, agl) {
+  let ahead = groundY(p.pos[0], p.pos[2]);
+  for (let k = 1; k <= 6; k++) {
+    const d = p.V * 0.4 * k;
+    ahead = Math.max(ahead, groundY(p.pos[0] + Math.sin(p.psi) * d, p.pos[2] + Math.cos(p.psi) * d));
+  }
+  return clamp((ahead + agl - p.pos[1]) * 0.01, -0.3, 0.45);
+}
+
+function flightUpdate(dt) {
+  const p = plane, now = performance.now();
+  p.prev = p.pos.slice();
+  p.prevQ = p.q;
+  const boosting = boostHeld();
+  if (boosting && !p.boostWas) audio.boostOn();
+  p.boostWas = boosting;
+  p.boost += ((boosting ? 1 : 0) - p.boost) * (1 - Math.exp(-dt * 3));
+  const manual = now - input.lastActive < CFG.idleMs || boosting || input.down;
+  if (!manual && !p.patrol) { p.patrolBase = p.psi; p.patrolT0 = simTime; }
+  p.patrol = !manual;
+
+  let phiT = 0, thetaT = 0, psiT = null;
+  const st = stick();
+  if (p.patrol) {
+    psiT = p.patrolBase + 0.9 * Math.sin((simTime - p.patrolT0) * 0.16);     // S-shaped patrol
+    thetaT = holdAltitude(p, 170);
+  } else if (rig.mode === 'top') {
+    const dx = st.nx * view.lowW / view.lowH, dy = -st.ny;                   // north up, east right
+    if (Math.hypot(dx, dy) > 0.08) psiT = Math.atan2(-dx, dy);
+    else psiT = p.psi;
+    thetaT = holdAltitude(p, 150);
+  } else {
+    const dz = (v) => (Math.abs(v) < 0.03 ? 0 : v);
+    phiT = clamp(dz(st.nx) * 1.6, -1, 1) * 1.2;
+    thetaT = clamp(-dz(st.ny) * 1.6, -1, 1) * 0.7;
+  }
+  if (psiT !== null) {
+    const lim = p.patrol ? 0.6 : 1.15;                                       // calm banks on patrol
+    phiT = clamp(-wrapPi(psiT - p.psi) * 2.2, -lim, lim);
+  }
+
+  // Never crash: climb for terrain on the predicted path; turn away if that is not enough.
+  const need = climbNeeded(p);
+  if (need > thetaT) thetaT = Math.min(need + 0.06, 1.2);
+  if (need > 0.8 && p.avoidT <= 0) {
+    p.avoidPsi = escapeHeading(p);
+    p.avoidT = 1.4;
+    if (!p.patrol) audio.warn();                                              // pull-up warning
+    if (p.patrol) { p.patrolBase = p.avoidPsi; p.patrolT0 = simTime; }
+  }
+  if (p.avoidT > 0) { p.avoidT -= dt; phiT = clamp(-wrapPi(p.avoidPsi - p.psi) * 2.5, -1.25, 1.25); }
+
+  if (input.rollRequest) {
+    input.rollRequest = false;
+    if (p.rollT < 0) { p.rollT = 0; p.rollDir = p.phi >= 0 ? 1 : -1; audio.roll(p.rollDir); }
+  }
+  if (p.rollT >= 0) {
+    p.rollT += dt / 0.9;
+    if (p.rollT >= 1) { p.rollT = -1; p.roll = 0; }
+    else p.roll = p.rollDir * 2 * Math.PI * smooth01(p.rollT);
+  }
+
+  // Damped response (inertia), speed with a little energy trade on climbs.
+  p.phi += (phiT - p.phi) * (1 - Math.exp(-dt * 3.2));
+  p.theta += (thetaT - p.theta) * (1 - Math.exp(-dt * (need > p.theta ? 4.0 : 2.4)));
+  p.theta = clamp(p.theta, -0.75, 1.25);
+  const Vt = 150 + 130 * p.boost;
+  p.V += (Vt - p.V) * (1 - Math.exp(-dt * 1.1)) - Math.sin(p.theta) * 9.81 * 0.3 * dt;
+  p.V = clamp(p.V, 95, 320);
+  p.psiDot = -Math.tan(clamp(p.phi, -1.25, 1.25)) * 9.81 * 3.0 / p.V;      // coordinated turn
+  p.psi += p.psiDot * dt;
+
+  const ct = Math.cos(p.theta);
+  p.vel = [Math.sin(p.psi) * ct * p.V, Math.sin(p.theta) * p.V, Math.cos(p.psi) * ct * p.V];
+  for (let i = 0; i < 3; i++) p.pos[i] += p.vel[i] * dt;
+  const floor = groundY(p.pos[0], p.pos[2]) + 9;                          // hard floor
+  if (p.pos[1] < floor) { p.pos[1] = floor; p.theta = Math.max(p.theta, 0.2); }
+  if (p.pos[1] > 2600) { p.pos[1] = 2600; p.theta = Math.min(p.theta, 0); }
+  p.agl = p.pos[1] - groundY(p.pos[0], p.pos[2]);
+  p.q = planeQuat(p);
+
+  // The world repeats every tile: keep coordinates small.
+  const tile = T.tile;
+  const sx = p.pos[0] >= tile ? -tile : p.pos[0] < 0 ? tile : 0;
+  const sz = p.pos[2] >= tile ? -tile : p.pos[2] < 0 ? tile : 0;
+  if (sx || sz) shiftWorld(sx, sz);
+}
+
+// =========================================================================
+// CAMERAS: chase, cockpit, top-down (north up); ~1 s blended transitions
+// =========================================================================
+const CAM_MODES = ['chase', 'cockpit', 'top'];
+const rig = {
+  mode: CAM_MODES.includes(params.get('cam')) ? params.get('cam') : 'chase',
+  t: 1, from: null, fs: [0, 0, 1],
+  rel: [0, 6, -26], q: [0, 0, 0, 1], fov: 1.1, prevRel: [0, 6, -26], prevQ: [0, 0, 0, 1], prevFov: 1.1,
+};
+const DEG = Math.PI / 180;
+function rigTarget(mode) {
+  const p = plane;
+  if (mode === 'chase') {
+    const f = rig.fs;
+    const rel = [-f[0] * 26, -f[1] * 26 + 6.5, -f[2] * 26];
+    const look = norm3([f[0] * 20 - rel[0], f[1] * 20 - rel[1], f[2] * 20 - rel[2]]);
+    const pu = quat.rot(p.q, [0, 1, 0]);
+    return { rel, q: quat.look(look, norm3([pu[0] * 0.3, 0.7 + pu[1] * 0.3, pu[2] * 0.3])), fov: (64 + 9 * p.boost) * DEG };
+  }
+  if (mode === 'cockpit') return { rel: quat.rot(p.q, [0, 1.2, 3.5]), q: p.q, fov: (74 + 8 * p.boost) * DEG };
+  return { rel: [0, 380, 0], q: quat.look([0, -1, 0], [0, 0, 1]), fov: 52 * DEG };
+}
+function cycleCamera() {
+  rig.from = { rel: rig.rel.slice(), q: rig.q, fov: rig.fov };
+  rig.t = 0;
+  rig.mode = CAM_MODES[(CAM_MODES.indexOf(rig.mode) + 1) % CAM_MODES.length];
+  audio.blip(CAM_MODES.indexOf(rig.mode));
+}
+function rigUpdate(dt) {
+  rig.prevRel = rig.rel; rig.prevQ = rig.q; rig.prevFov = rig.fov;
+  rig.fs = norm3(lerp3(rig.fs, norm3(plane.vel), 1 - Math.exp(-dt * 4)));
+  const tgt = rigTarget(rig.mode);
+  let rel = tgt.rel, q = tgt.q, fov = tgt.fov;
+  if (rig.t < 1) {
+    rig.t = Math.min(1, rig.t + dt / 1.0);
+    const s = smooth01(rig.t);
+    rel = lerp3(rig.from.rel, tgt.rel, s);
+    q = quat.slerp(rig.from.q, tgt.q, s);
+    fov = lerp(rig.from.fov, tgt.fov, s);
+  }
+  // Keep the eye out of the terrain, also mid-transition.
+  const g = groundY(plane.pos[0] + rel[0], plane.pos[2] + rel[2]) + 4;
+  if (plane.pos[1] + rel[1] < g) rel = [rel[0], g - plane.pos[1], rel[2]];
+  rig.rel = rel; rig.q = q; rig.fov = fov;
+}
+const cockpitShown = () => (rig.mode === 'cockpit' ? rig.t > 0.55 : rig.from && rig.t < 0.45 && rigPrevMode() === 'cockpit');
+const rigPrevMode = () => CAM_MODES[(CAM_MODES.indexOf(rig.mode) + CAM_MODES.length - 1) % CAM_MODES.length];
+
+// =========================================================================
+// EFFECTS: particles, wingtip trails, flares
+// =========================================================================
+const MAXP = 2600;
+const parts = Array.from({ length: MAXP }, () => ({ alive: false }));
+let partCursor = 0;
+function spawn(o) {
+  for (let n = 0; n < MAXP; n++) {
+    const p = parts[partCursor];
+    partCursor = (partCursor + 1) % MAXP;
+    if (!p.alive) { Object.assign(p, { grow: 0, drag: 0, grav: 0, size: -1 }, o, { alive: true, max: o.life }); return p; }
+  }
+  return null;
+}
+const rand = (a, b) => a + Math.random() * (b - a);
+function spark(x, y, z, vx, vy, vz, life = rand(0.4, 0.9)) {
+  spawn({ x, y, z, vx, vy, vz, life, r: 1.0, g: rand(0.35, 0.7), b: 0.12, a: 1, size: Math.random() < 0.25 ? -2 : -1, drag: 0.6, grav: 9.8 });
+}
+function smoke(x, y, z, vx, vy, vz, life = 2.4) {
+  spawn({ x, y, z, vx, vy, vz, life, r: 0.34, g: 0.31, b: 0.40, a: 0.45, size: 1.8, grow: 1.3, drag: 1.4, grav: -0.6 });
+}
+function stepParticles(dt) {
+  for (const p of parts) {
+    if (!p.alive) continue;
+    p.life -= dt;
+    if (p.life <= 0) { p.alive = false; continue; }
+    const k = Math.exp(-p.drag * dt);
+    p.vx *= k; p.vy = p.vy * k - p.grav * dt; p.vz *= k;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    if (p.size > 0) p.size += p.grow * dt;
+    const g = groundY(p.x, p.z);
+    if (p.y < g) { p.y = g; p.vy = Math.abs(p.vy) * 0.2; }
+  }
+}
+
+const TRAIL_N = 150;
+const trails = [0, 1].map(() => ({ buf: new Float32Array(TRAIL_N * 3), inten: new Float32Array(TRAIL_N), head: 0, count: 0 }));
+function pushTrail(tr, pnt, inten) {
+  tr.buf.set(pnt, tr.head * 3);
+  tr.inten[tr.head] = inten;
+  tr.head = (tr.head + 1) % TRAIL_N;
+  tr.count = Math.min(TRAIL_N, tr.count + 1);
+}
+
+const flares = [], flashes = [];
+function fireFlares() {
+  if (phase !== 'ready') return;
+  // Fired forward and up from the nose, so at low level they arc ahead of
+  // the aircraft and burst where the chase camera can see them.
+  const p = plane, right = quat.rot(p.q, [-1, 0, 0]), fwd = norm3(p.vel);
+  for (const s of [-1, 1]) {
+    if (flares.length >= 16) flares.shift();
+    const v = add3(add3(p.vel, scl3(fwd, 100)), add3(scl3(right, s * 26), [0, 16, 0]));
+    flares.push({ x: p.pos[0], y: p.pos[1] - 1, z: p.pos[2], vx: v[0], vy: v[1], vz: v[2], life: 9, seed: Math.random() * 10 });
+  }
+  audio.flareLaunch(panOf(p.pos));
+}
+function stepFlares(dt) {
+  for (let i = flares.length - 1; i >= 0; i--) {
+    const f = flares[i];
+    const k = Math.exp(-0.05 * dt);
+    f.vx *= k; f.vz *= k; f.vy = f.vy * k - 15.7 * dt;
+    f.x += f.vx * dt; f.y += f.vy * dt; f.z += f.vz * dt;
+    f.life -= dt;
+    for (let n = 0; n < 2; n++) spark(f.x, f.y, f.z, rand(-6, 6) - f.vx * 0.1, rand(-2, 6), rand(-6, 6) - f.vz * 0.1);
+    if (Math.random() < 0.5) smoke(f.x, f.y, f.z, f.vx * 0.05, rand(0, 2), f.vz * 0.05);
+    const g = groundY(f.x, f.z);
+    if (f.y <= g) {
+      flashes.push({ x: f.x, y: g + 2, z: f.z, t: 0 });
+      audio.boom(len3(sub3([f.x, g, f.z], audioCam.pos)), panOf([f.x, g, f.z]));
+      for (let n = 0; n < 34; n++) {
+        const a = (n / 34) * Math.PI * 2, s = rand(20, 32);
+        spark(f.x, g + 1, f.z, Math.cos(a) * s, rand(4, 14), Math.sin(a) * s, rand(0.6, 1.2));
+      }
+      for (let n = 0; n < 8; n++) { const a = (n / 8) * Math.PI * 2; smoke(f.x, g + 2, f.z, Math.cos(a) * 9, 2, Math.sin(a) * 9, 3); }
+      flares.splice(i, 1);
+    } else if (f.life <= 0) {
+      for (let n = 0; n < 4; n++) smoke(f.x, f.y, f.z, rand(-2, 2), rand(0, 2), rand(-2, 2));
+      flares.splice(i, 1);
+    }
+  }
+  for (let i = flashes.length - 1; i >= 0; i--) { flashes[i].t += dt; if (flashes[i].t > 0.35) flashes.splice(i, 1); }
+}
+
+// Snow mist over land/ice, ice-crystal wake over the sea, when flying low.
+function lowPassEffects() {
+  const p = plane;
+  p.lowFx = p.agl > 60 ? 0 : (1 - p.agl / 60) * (0.6 + 0.4 * p.boost);
+  if (p.agl > 60) return;
+  const k = 1 - p.agl / 60;
+  const n = Math.floor(k * (3 + 9 * p.boost) + Math.random());
+  const back = norm3([-p.vel[0], 0, -p.vel[2]]);
+  const side = [back[2], 0, -back[0]];
+  for (let i = 0; i < n; i++) {
+    const d = rand(0, 30), l = rand(-9, 9);
+    const x = p.pos[0] + back[0] * d + side[0] * l, z = p.pos[2] + back[2] * d + side[2] * l;
+    const ty = terrainY(x, z), g = Math.max(ty, 0);
+    if (ty <= 0) {
+      spawn({ x, y: g + 0.5, z, vx: rand(-3, 3) + p.vel[0] * 0.06, vy: rand(7, 16), vz: rand(-3, 3) + p.vel[2] * 0.06,
+        life: rand(0.6, 1.0), r: 0.72, g: 0.95, b: 1.0, a: 0.9, size: Math.random() < 0.4 ? -2 : -1, drag: 0.6, grav: 14 });
+    } else {
+      spawn({ x, y: g + 0.5, z, vx: rand(-4, 4) + p.vel[0] * 0.08, vy: rand(3, 8), vz: rand(-4, 4) + p.vel[2] * 0.08,
+        life: rand(1.0, 1.8), r: 0.88, g: 0.92, b: 1.0, a: 0.6, size: 1.6, grow: 2.5, drag: 1.8, grav: 1.5 });
+    }
+  }
+}
+
+function shiftWorld(dx, dz) {
+  const sh = (o) => { o[0] += dx; o[2] += dz; };
+  sh(plane.pos); sh(plane.prev);
+  for (const p of parts) if (p.alive) { p.x += dx; p.z += dz; }
+  for (const f of flares) { f.x += dx; f.z += dz; }
+  for (const f of flashes) { f.x += dx; f.z += dz; }
+  for (const tr of trails) for (let i = 0; i < TRAIL_N; i++) { tr.buf[i * 3] += dx; tr.buf[i * 3 + 2] += dz; }
+}
+
+// =========================================================================
+// FIXED-STEP UPDATE
+// =========================================================================
+function update(dt) {
+  if (phase !== 'ready') return;
+  simTime += dt;
+  flightUpdate(dt);
+  rigUpdate(dt);
+  const p = plane;
+  const inten = clamp(0.25 + Math.abs(p.phi) * 0.45 + p.boost * 0.35, 0, 1);
+  pushTrail(trails[0], add3(p.pos, quat.rot(p.q, PLANE_POINTS.tipLeft)), inten);
+  pushTrail(trails[1], add3(p.pos, quat.rot(p.q, PLANE_POINTS.tipRight)), inten);
+  lowPassEffects();
+  stepFlares(dt);
+  stepParticles(dt);
+}
+
+// =========================================================================
+// RENDER (per display frame, interpolated)
+// =========================================================================
+const lightPos = new Float32Array(24 * 4), lightCol = new Float32Array(24 * 4);
+const siteBuf = new Float32Array(24 * 4);
+const wrapD = (d) => d - T.tile * Math.round(d / T.tile);
+
+function buildLights(planePos, time) {
+  let n = 0;
+  const put = (x, y, z, r, cr, cg, cb) => {
+    if (n >= 24) return;
+    lightPos.set([x, y, z, r], n * 4);
+    lightCol.set([cr, cg, cb, 0], n * 4);
+    n++;
+  };
+  // aircraft glow on the ground below, fading with height
+  const g = groundY(planePos[0], planePos[2]);
+  const gi = 1.3 * Math.exp(-(planePos[1] - g) / 110);
+  if (gi > 0.05) put(planePos[0], g + 3, planePos[2], 26, 0.55 * gi, 0.85 * gi, 1.0 * gi);
+  for (const f of flashes) { const k = 1 - f.t / 0.35; put(f.x, f.y, f.z, 170, 2.2 * k, 1.4 * k, 0.6 * k); }
+  for (const f of flares) { const fl = 1.1 + 0.3 * Math.sin(time * 40 + f.seed); put(f.x, f.y, f.z, 95, fl, 0.45 * fl, 0.15 * fl); }
+  const sorted = T.sites.map((s) => ({ s, d: Math.hypot(wrapD(s.x - planePos[0]), wrapD(s.z - planePos[2])) })).sort((a, b) => a.d - b.d);
+  for (const { s } of sorted) {
+    if (s.type === 'outpost') put(s.x, s.y + 6, s.z, 55, 1.0, 0.52, 0.18);
+    else { const on = towerOn(s, time); put(s.x, s.y + 4, s.z, 18, 0.9 * on, 0.08 * on, 0.1 * on); }
+  }
+  return { pos: lightPos, col: lightCol, count: n };
+}
+const towerOn = (s, time) => ((time * 0.8 + (s.x * 0.013) % 1) % 1 < 0.5 ? 1 : 0.15);
+
+function buildDyn(cam, planePos, planeQ, time, showPlane) {
+  const D = renderer.dynData;
+  let n = 0;
+  const cx = cam.pos[0], cy = cam.pos[1], cz = cam.pos[2];
+  const v = (x, y, z, r, g, b, a, size) => {
+    if (n >= DYN_MAX) return;
+    const o = n * DYN_FLOATS;
+    D[o] = x - cx; D[o + 1] = y - cy; D[o + 2] = z - cz;
+    D[o + 3] = r; D[o + 4] = g; D[o + 5] = b; D[o + 6] = a; D[o + 7] = size;
+    n++;
+  };
+  const draws = [];
+  const near = (s) => [cx + wrapD(s.x - cx), s.y, cz + wrapD(s.z - cz)];
+
+  // radio masts (lines)
+  let start = n;
+  for (const s of T.sites) {
+    if (s.type !== 'tower') continue;
+    const [x, y, z] = near(s);
+    v(x, y, z, 0.22, 0.22, 0.28, 1, -1);
+    v(x, y + 40, z, 0.22, 0.22, 0.28, 1, -1);
+  }
+  draws.push(['lines', start, n - start]);
+
+  // wingtip trails (line strips, fading)
+  for (let t = 0; t < 2; t++) {
+    const tr = trails[t];
+    start = n;
+    if (showPlane || rig.mode === 'cockpit') {
+      const tip = add3(planePos, quat.rot(planeQ, t ? PLANE_POINTS.tipRight : PLANE_POINTS.tipLeft));
+      v(tip[0], tip[1], tip[2], 0.85, 0.93, 1.0, tr.inten[(tr.head + TRAIL_N - 1) % TRAIL_N] * 0.8, -1);
+    }
+    for (let i = 0; i < tr.count; i++) {
+      const j = (tr.head - 1 - i + TRAIL_N * 2) % TRAIL_N;
+      const fade = 1 - i / tr.count;
+      v(tr.buf[j * 3], tr.buf[j * 3 + 1], tr.buf[j * 3 + 2], 0.85, 0.93, 1.0, tr.inten[j] * fade * 0.8, -1);
+    }
+    draws.push(['strip', start, n - start]);
+  }
+
+  // points
+  start = n;
+  for (const s of T.sites) {
+    const [x, y, z] = near(s);
+    if (s.type === 'outpost') {
+      v(x, y + 6, z, 1.0, 0.62, 0.22, 1, -2);
+      v(x + 7, y + 3, z + 3, 1.0, 0.5, 0.15, 1, -1);
+      v(x - 5, y + 3, z - 6, 1.0, 0.5, 0.15, 1, -1);
+    } else {
+      const on = towerOn(s, time);
+      v(x, y + 41, z, 1.0, 0.12, 0.15, on, -2);
+      v(x, y + 20, z, 0.8, 0.1, 0.12, 0.8, -1);
+    }
+  }
+  for (const p of parts) {
+    if (!p.alive) continue;
+    const f = p.life / p.max;
+    v(p.x, p.y, p.z, p.r, p.g, p.b, p.a * Math.min(1, f * 1.6), p.size);
+  }
+  for (const f of flares) {
+    v(f.x, f.y, f.z, 1.0, 0.55, 0.2, 0.7, -5);
+    v(f.x, f.y, f.z, 1.0, 0.92, 0.6, 1, -3);
+  }
+  for (const f of flashes) v(f.x, f.y, f.z, 1.0, 0.95, 0.75, 1 - f.t / 0.35, -7);
+  if (showPlane) {
+    const fwd = quat.rot(planeQ, [0, 0, 1]);
+    // afterburner: ice-blue core, length follows boost
+    const L = 1.4 + plane.boost * 9 + Math.sin(time * 37) * 0.4 * (0.3 + plane.boost);
+    const steps = 6 + Math.round(plane.boost * 8);
+    for (const key of ['nozzleLeft', 'nozzleRight']) {
+      const base = add3(planePos, quat.rot(planeQ, PLANE_POINTS[key]));
+      for (let i = 0; i < steps; i++) {
+        const s = i / steps;
+        const pt = add3(base, scl3(fwd, -s * L));
+        const core = s < 0.35;
+        v(pt[0], pt[1], pt[2], core ? 0.85 : 0.35, core ? 0.97 : 0.62, 1.0, (1 - s) * (0.6 + 0.4 * plane.boost), 0.55 * (1 - s * 0.6));
+      }
+    }
+    // navigation lights: red left, green right, blinking
+    const blink = (time % 1.0) < 0.14 ? 1 : 0.35;
+    const nl = add3(planePos, quat.rot(planeQ, PLANE_POINTS.navLeft));
+    const nr = add3(planePos, quat.rot(planeQ, PLANE_POINTS.navRight));
+    v(nl[0], nl[1], nl[2], 1.0, 0.15, 0.2, blink, -2);
+    v(nr[0], nr[1], nr[2], 0.2, 1.0, 0.45, blink, -2);
+  }
+  draws.push(['points', start, n - start]);
+  return { data: D, count: n, draws };
+}
+
+function render(alpha, dt, wallTime) {
+  governResolution(dt);
+  if (contextLost) { hud.draw({ lost: true }, wallTime); return; }
+  if (phase === 'loading') {
+    renderer.render({ view: 'blank' });
+    hud.drawLoading(T.progress, T.stage, T.seed, T.size, wallTime);
+    if (readyAt && performance.now() >= readyAt) { phase = 'ready'; audio.chime(); }
+    if (snapshotWaiters.length) resolveSnapshots();
+    return;
+  }
+  const time = simTime + alpha * CFG.physicsStep;
+  const pp = lerp3(plane.prev, plane.pos, alpha);
+  const pq = quat.slerp(plane.prevQ, plane.q, alpha);
+  const rel = lerp3(rig.prevRel, rig.rel, alpha);
+  const cq = quat.slerp(rig.prevQ, rig.q, alpha);
+  const fov = lerp(rig.prevFov, rig.fov, alpha);
+  const camPos = add3(pp, rel);
+  const b = quat.basis(cq);
+  const cam = { pos: camPos, fwd: b.fwd, up: b.up, right: b.right, fov };
+  const showPlane = len3(rel) > 6;
+
+  const frame = { view: debugView, cam, time, stepScale: view.stepScale, lights: buildLights(pp, time) };
+  if (debugView === 'world') {
+    frame.plane = showPlane ? { model: mat4FromQuatPos(pq, sub3(pp, camPos)), glow: 0.3 + plane.boost * 0.9 } : null;
+    frame.dyn = buildDyn(cam, pp, pq, time, showPlane);
+  } else {
+    const m = { center: [pp[0] / T.tile, pp[2] / T.tile], zoom: mapState.zoom, grid: mapState.grid, sites: siteBuf };
+    const hl = Math.hypot(plane.vel[0], plane.vel[2]) || 1;
+    m.camDir = [-plane.vel[0] / hl, plane.vel[2] / hl];
+    m.siteCount = Math.min(24, T.sites.length);
+    T.sites.slice(0, 24).forEach((s, i) => siteBuf.set([s.x / T.tile, s.z / T.tile, s.type === 'tower' ? 1 : 0, 0], i * 4));
+    frame.map = m;
+  }
+  renderer.render(frame);
+
+  audioCam = { pos: camPos, right: b.right };
+  const bank = plane.phi + plane.roll;
+  audio.update({
+    speed: plane.V, boost: plane.boost, bank: plane.phi, lowFx: plane.lowFx || 0,
+    camDist: len3(rel), cockpit: rig.mode === 'cockpit' && rig.t > 0.5, ready: true,
+  });
+  hud.draw({
+    visible: hudVisible, mode: rig.mode, cockpit: cockpitShown() && debugView === 'world', view: debugView,
+    patrol: plane.patrol, boost: plane.boost, fov, sound: audio.state,
+    speedKt: plane.V * 1.944, alt: pp[1], agl: plane.agl,
+    hdg: ((-plane.psi / DEG) % 360 + 360) % 360, pitch: plane.theta, bank,
+    debug: debugVisible ? { fps: loop.stats.fps, frameMs: loop.stats.frameMs, stepScale: view.stepScale } : null,
+  }, wallTime);
+  if (snapshotWaiters.length) resolveSnapshots();
+}
+
+// ---- snapshot (P key / __pw.snapshot()) ----------------------------------
+const snapshotWaiters = [];
+function resolveSnapshots() {
+  const out = document.createElement('canvas');
+  out.width = window.innerWidth; out.height = window.innerHeight;
+  const c = out.getContext('2d');
+  c.imageSmoothingEnabled = false;
+  c.drawImage(worldCanvas, 0, 0, out.width, out.height);
+  c.drawImage(hudCanvas, 0, 0, out.width, out.height);
+  const url = out.toDataURL('image/png');
+  snapshotWaiters.splice(0).forEach((fn) => fn(url));
+}
+const snapshot = () => new Promise((res) => snapshotWaiters.push(res));
+
+// =========================================================================
+// INPUT EVENTS
+// =========================================================================
+window.addEventListener('keydown', (e) => {
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (e.repeat) return;
+  if (e.code === 'KeyN') audio.toggleMute(); else audio.start();
+  if (e.code === 'Space') cycleCamera();
+  if (e.code === 'KeyF') fireFlares();
+  if (e.code === 'Digit1') renderer.settings.quantize = !renderer.settings.quantize;
+  if (e.code === 'Digit2') renderer.settings.dither = !renderer.settings.dither;
+  if (e.code === 'KeyM') debugView = debugView === 'map' ? 'world' : 'map';
+  if (e.code === 'KeyG') mapState.grid = !mapState.grid;
+  if (e.code === 'KeyH') hudVisible = !hudVisible;
+  if (e.code === 'KeyI') debugVisible = !debugVisible;
+  if (e.code === 'KeyP') snapshot().then((url) => {
+    const a = document.createElement('a');
+    a.href = url; a.download = `aurora-${Date.now()}.png`; a.click();
+  });
+  if (e.code.startsWith('Shift')) input.lastActive = performance.now();
+});
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+document.addEventListener('visibilitychange', () => audio.suspend(document.hidden));
+window.addEventListener('blur', () => { keys.clear(); input.down = false; });
+window.addEventListener('mousemove', (e) => {
+  input.nx = clamp(e.clientX / window.innerWidth * 2 - 1, -1, 1);
+  input.ny = clamp(e.clientY / window.innerHeight * 2 - 1, -1, 1);
+  input.lastActive = performance.now();
+});
+worldCanvas.addEventListener('mousedown', (e) => {
+  audio.start();
+  input.lastActive = performance.now();
+  if (e.button === 0) { input.down = true; input.downAt = performance.now(); }
+  if (e.button === 2) fireFlares();
+});
+window.addEventListener('mouseup', (e) => {
+  if (e.button !== 0 || !input.down) return;
+  if (performance.now() - input.downAt < 180) input.rollRequest = true;   // click = barrel roll
+  input.down = false;
+});
+worldCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+window.addEventListener('wheel', (e) => {
+  if (debugView !== 'map') return;
+  mapState.zoom = clamp(mapState.zoom * (e.deltaY > 0 ? 1.12 : 1 / 1.12), 0.15, 4);
+}, { passive: true });
+
+// ---- WebGL context loss: pause, then rebuild everything from kept data ----
+worldCanvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); contextLost = true; });
+worldCanvas.addEventListener('webglcontextrestored', () => {
+  try {
+    const settings = renderer.settings;
+    renderer = createRenderer(worldCanvas, planeMesh);
+    Object.assign(renderer.settings, settings);
+    if (T.rgba) renderer.uploadTerrain(T, T.rgba, T.accel, T.accelInfo);
+    contextLost = false;
+    applyResolution();
+    hud.invalidate();
+  } catch (err) { fatal(`Could not restore WebGL:\n${err.message}`); }
+});
+
+// =========================================================================
+// MAIN LOOP: rAF render + fixed-step physics
+// =========================================================================
+function createLoop({ step, maxSteps = 5, update, render }) {
+  const stats = { fps: 0, frameMs: 16.7 };
+  let last = 0, acc = 0, winStart = 0, winFrames = 0;
+  function frame(now) {
+    if (!last) { last = now; winStart = now; }
+    const dt = Math.min((now - last) / 1000, 0.25);
+    last = now;
+    acc += dt;
+    let steps = 0;
+    while (acc >= step && steps < maxSteps) { update(step); acc -= step; steps++; }
+    if (steps === maxSteps && acc >= step) acc = 0;
+    render(acc / step, dt, now / 1000);
+    stats.frameMs += (dt * 1000 - stats.frameMs) * 0.1;
+    winFrames++;
+    if (now - winStart >= 500) { stats.fps = winFrames * 1000 / (now - winStart); winStart = now; winFrames = 0; }
+    requestAnimationFrame(frame);
+  }
+  return { stats, start() { requestAnimationFrame(frame); } };
+}
+
+const loop = createLoop({ step: CFG.physicsStep, update, render });
+applyResolution();
+loop.start();
+
+// Debug / test handle.
+window.__pw = {
+  get renderer() { return renderer; }, view, plane, rig, T, CFG, input, keys, parts, flares, gov,
+  get phase() { return phase; }, snapshot, cycleCamera, fireFlares, update, terrainY, groundY,
+  setDebugView: (v) => { debugView = v; }, mapState, audio,
+  // Synchronous benchmark: full frame (raymarch, raster, post, HUD) n times.
+  bench(n = 30) {
+    const gl = renderer.gl, px = new Uint8Array(4);
+    render(1, 0, performance.now() / 1000);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const t0 = performance.now();
+    for (let i = 0; i < n; i++) render(1, 0, performance.now() / 1000);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return (performance.now() - t0) / n;
+  },
+};
+})();
+</script>
+</body>
+</html>
